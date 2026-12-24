@@ -1,0 +1,623 @@
+const express = require('express');
+const session = require('express-session');
+const sqlite3 = require('sqlite3').verbose();
+const crypto = require('crypto');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const DB_PATH = path.join(__dirname, 'accuracy_cup.db');
+
+app.use(express.json({ limit: '15mb' }));
+app.use(express.static(path.join(__dirname, '..', 'app')));
+
+app.use(
+  session({
+    secret: 'prijedor-open-cup-fai-accuracy-secret-2026',
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      httpOnly: true,
+      maxAge: 1000 * 60 * 60 * 12 // 12 hours
+    }
+  })
+);
+
+// --- Database Initialization ---
+const db = new sqlite3.Database(DB_PATH, (err) => {
+  if (err) console.error('SQLite connection error:', err.message);
+  else console.log('Connected to SQLite database:', DB_PATH);
+});
+
+function runSql(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function (err) {
+      if (err) reject(err);
+      else resolve({ lastID: this.lastID, changes: this.changes });
+    });
+  });
+}
+
+function getSql(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) reject(err);
+      else resolve(row);
+    });
+  });
+}
+
+function allSql(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) reject(err);
+      else resolve(rows);
+    });
+  });
+}
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, key] = stored.split(':');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(key, 'hex'), Buffer.from(hash, 'hex'));
+}
+
+const DEFAULT_SETTINGS = {
+  meet_title: 'Prijedor Open Cup',
+  meet_subtitle: 'Aeroklub "Prijedor" — Urije Airfield',
+  meet_location: 'Prijedor, Bosnia and Herzegovina',
+  meet_dates: '2026',
+  chief_judge: '',
+  meet_director: '',
+  logo_data: '', // Empty string = use default club logo
+  planned_rounds: 8,
+  active_rounds: 8,
+  enable_sf: 1,
+  sf_percent: 25,
+  sf_count_override: null,
+  enable_f: 1,
+  f_percent: 10,
+  f_count_override: null,
+  team_scoring_mode: 'best4', // 'best4' or 'all5'
+  junior_max_age: 24,
+  master_min_age: 50,
+  cat_individual_overall: 1,
+  cat_team_overall: 1,
+  cat_male: 0,
+  cat_female: 1,
+  cat_junior: 1,
+  cat_senior: 0,
+  cat_master: 1,
+  cat_nationality: 0,
+  nationality_filter: 'BIH',
+  locked_rounds: '[]' // JSON array of locked round keys e.g. ["R1","R2"]
+};
+
+async function initDb() {
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'user')),
+      active INTEGER NOT NULL DEFAULT 1
+    )
+  `);
+
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      data TEXT NOT NULL
+    )
+  `);
+
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS teams (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      nationality TEXT DEFAULT ''
+    )
+  `);
+
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS competitors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      bib TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      dob TEXT NOT NULL,
+      sex TEXT NOT NULL CHECK(sex IN ('M', 'F')),
+      nationality TEXT NOT NULL,
+      team_id INTEGER NULL,
+      age_cat_override TEXT DEFAULT '',
+      tiebreak_score INTEGER NULL,
+      FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE SET NULL
+    )
+  `);
+
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS scores (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      competitor_id INTEGER NOT NULL,
+      round_key TEXT NOT NULL,
+      value INTEGER NULL,
+      status TEXT NOT NULL DEFAULT 'VALID' CHECK(status IN ('VALID', 'RJ', 'DQ')),
+      updated_by TEXT DEFAULT '',
+      updated_at TEXT DEFAULT '',
+      UNIQUE(competitor_id, round_key),
+      FOREIGN KEY(competitor_id) REFERENCES competitors(id) ON DELETE CASCADE
+    )
+  `);
+
+  await runSql(`
+    CREATE TABLE IF NOT EXISTS team_tiebreaks (
+      team_id INTEGER PRIMARY KEY,
+      tiebreak_score INTEGER NULL,
+      FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Seed default admin if no users exist
+  const userCount = await getSql(`SELECT COUNT(*) AS cnt FROM users`);
+  if (userCount.cnt === 0) {
+    await runSql(
+      `INSERT INTO users (username, full_name, password_hash, role, active) VALUES (?, ?, ?, 'admin', 1)`,
+      ['admin', 'Chief Administrator', hashPassword('admin123')]
+    );
+    console.log('Seeded default admin account -> username: admin | password: admin123');
+  }
+
+  // Seed default settings if missing
+  const settingsRow = await getSql(`SELECT id FROM settings WHERE id = 1`);
+  if (!settingsRow) {
+    await runSql(`INSERT INTO settings (id, data) VALUES (1, ?)`, [
+      JSON.stringify(DEFAULT_SETTINGS)
+    ]);
+  }
+}
+
+// --- Auth Middleware ---
+function requireAuth(req, res, next) {
+  if (!req.session || !req.session.user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.session || !req.session.user || req.session.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Administrator privileges required' });
+  }
+  next();
+}
+
+// --- Auth & User Routes ---
+app.get('/api/me', (req, res) => {
+  res.json({ user: req.session.user || null });
+});
+
+app.post('/api/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password are required' });
+    }
+    const user = await getSql(`SELECT * FROM users WHERE username = ?`, [username.trim()]);
+    if (!user || !user.active || !verifyPassword(password, user.password_hash)) {
+      return res.status(401).json({ error: 'Invalid credentials or inactive account' });
+    }
+    req.session.user = {
+      id: user.id,
+      username: user.username,
+      full_name: user.full_name,
+      role: user.role
+    };
+    res.json({ user: req.session.user });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/logout', (req, res) => {
+  req.session.destroy(() => {
+    res.json({ ok: true });
+  });
+});
+
+app.get('/api/users', requireAdmin, async (req, res) => {
+  try {
+    const users = await allSql(
+      `SELECT id, username, full_name, role, active FROM users ORDER BY id ASC`
+    );
+    res.json(users);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/users', requireAdmin, async (req, res) => {
+  try {
+    const { username, full_name, password, role } = req.body;
+    if (!username || !full_name || !password || !['admin', 'user'].includes(role)) {
+      return res.status(400).json({ error: 'All user fields are required' });
+    }
+    await runSql(
+      `INSERT INTO users (username, full_name, password_hash, role, active) VALUES (?, ?, ?, ?, 1)`,
+      [username.trim(), full_name.trim(), hashPassword(password), role]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: 'Username already exists or invalid data' });
+  }
+});
+
+app.put('/api/users/:id', requireAdmin, async (req, res) => {
+  try {
+    const { full_name, password, role, active } = req.body;
+    const id = Number(req.params.id);
+    if (password && password.trim()) {
+      await runSql(
+        `UPDATE users SET full_name = ?, password_hash = ?, role = ?, active = ? WHERE id = ?`,
+        [full_name.trim(), hashPassword(password.trim()), role, active ? 1 : 0, id]
+      );
+    } else {
+      await runSql(
+        `UPDATE users SET full_name = ?, role = ?, active = ? WHERE id = ?`,
+        [full_name.trim(), role, active ? 1 : 0, id]
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+// --- Settings & Logo Routes ---
+app.get('/api/settings', requireAuth, async (req, res) => {
+  try {
+    const row = await getSql(`SELECT data FROM settings WHERE id = 1`);
+    const parsed = row ? { ...DEFAULT_SETTINGS, ...JSON.parse(row.data) } : DEFAULT_SETTINGS;
+    res.json(parsed);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/settings', requireAdmin, async (req, res) => {
+  try {
+    const row = await getSql(`SELECT data FROM settings WHERE id = 1`);
+    const current = row ? JSON.parse(row.data) : DEFAULT_SETTINGS;
+    const updated = { ...current, ...req.body };
+    await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(updated)]);
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Teams Routes ---
+app.get('/api/teams', requireAuth, async (req, res) => {
+  try {
+    const teams = await allSql(`
+      SELECT t.*, tt.tiebreak_score
+      FROM teams t
+      LEFT JOIN team_tiebreaks tt ON tt.team_id = t.id
+      ORDER BY t.code ASC
+    `);
+    res.json(teams);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/teams', requireAdmin, async (req, res) => {
+  try {
+    const { code, name, nationality } = req.body;
+    if (!code || !name) {
+      return res.status(400).json({ error: 'Team code and name are required' });
+    }
+    const result = await runSql(
+      `INSERT INTO teams (code, name, nationality) VALUES (?, ?, ?)`,
+      [code.trim().toUpperCase(), name.trim(), (nationality || '').trim().toUpperCase()]
+    );
+    res.json({ id: result.lastID });
+  } catch (err) {
+    res.status(400).json({ error: 'Team code already exists or invalid data' });
+  }
+});
+
+app.put('/api/teams/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { code, name, nationality, tiebreak_score } = req.body;
+    await runSql(
+      `UPDATE teams SET code = ?, name = ?, nationality = ? WHERE id = ?`,
+      [code.trim().toUpperCase(), name.trim(), (nationality || '').trim().toUpperCase(), id]
+    );
+    if (tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined) {
+      await runSql(`DELETE FROM team_tiebreaks WHERE team_id = ?`, [id]);
+    } else {
+      await runSql(
+        `INSERT INTO team_tiebreaks (team_id, tiebreak_score) VALUES (?, ?)
+         ON CONFLICT(team_id) DO UPDATE SET tiebreak_score = excluded.tiebreak_score`,
+        [id, Number(tiebreak_score)]
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/teams/:id', requireAdmin, async (req, res) => {
+  try {
+    await runSql(`DELETE FROM teams WHERE id = ?`, [Number(req.params.id)]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Competitors Routes ---
+app.get('/api/competitors', requireAuth, async (req, res) => {
+  try {
+    const rows = await allSql(`
+      SELECT c.*, t.code AS team_code, t.name AS team_name
+      FROM competitors c
+      LEFT JOIN teams t ON c.team_id = t.id
+      ORDER BY c.bib ASC
+    `);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/competitors', requireAdmin, async (req, res) => {
+  try {
+    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override } = req.body;
+    if (!bib || !full_name || !dob || !['M', 'F'].includes(sex) || !nationality) {
+      return res.status(400).json({ error: 'Bib, name, DOB, sex, and nationality are required' });
+    }
+    const result = await runSql(
+      `INSERT INTO competitors (bib, full_name, dob, sex, nationality, team_id, age_cat_override)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bib.trim().toUpperCase(),
+        full_name.trim(),
+        dob.trim(),
+        sex,
+        nationality.trim().toUpperCase(),
+        team_id ? Number(team_id) : null,
+        age_cat_override || ''
+      ]
+    );
+    res.json({ id: result.lastID });
+  } catch (err) {
+    res.status(400).json({ error: 'Competitor number already exists or invalid data' });
+  }
+});
+
+app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score } = req.body;
+    const tb =
+      tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined
+        ? null
+        : Number(tiebreak_score);
+
+    await runSql(
+      `UPDATE competitors
+       SET bib = ?, full_name = ?, dob = ?, sex = ?, nationality = ?, team_id = ?, age_cat_override = ?, tiebreak_score = ?
+       WHERE id = ?`,
+      [
+        bib.trim().toUpperCase(),
+        full_name.trim(),
+        dob.trim(),
+        sex,
+        nationality.trim().toUpperCase(),
+        team_id ? Number(team_id) : null,
+        age_cat_override || '',
+        tb,
+        id
+      ]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/competitors/:id', requireAdmin, async (req, res) => {
+  try {
+    await runSql(`DELETE FROM competitors WHERE id = ?`, [Number(req.params.id)]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Scores Routes ---
+app.get('/api/scores', requireAuth, async (req, res) => {
+  try {
+    const scores = await allSql(`SELECT * FROM scores`);
+    res.json(scores);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/scores', requireAuth, async (req, res) => {
+  try {
+    const { competitor_id, round_key, value, status } = req.body;
+    const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
+    const settings = settingsRow ? JSON.parse(settingsRow.data) : DEFAULT_SETTINGS;
+    const lockedRounds = JSON.parse(settings.locked_rounds || '[]');
+
+    // Only Admin can modify scores in a locked round
+    if (lockedRounds.includes(round_key) && req.session.user.role !== 'admin') {
+      return res.status(403).json({ error: `Round ${round_key} is locked by Chief Judge/Admin` });
+    }
+
+    if (status === 'CLEAR') {
+      await runSql(`DELETE FROM scores WHERE competitor_id = ? AND round_key = ?`, [
+        Number(competitor_id),
+        round_key
+      ]);
+      return res.json({ ok: true });
+    }
+
+    let finalStatus = status || 'VALID';
+    let finalValue = null;
+
+    if (finalStatus === 'DQ') {
+      finalValue = 16;
+    } else if (finalStatus === 'RJ') {
+      finalValue = null;
+    } else {
+      finalStatus = 'VALID';
+      const num = Number(value);
+      if (isNaN(num) || num < 0 || num > 16) {
+        return res.status(400).json({ error: 'FAI score must be between 0 and 16 cm' });
+      }
+      finalValue = Math.round(num);
+    }
+
+    const now = new Date().toISOString();
+    await runSql(
+      `INSERT INTO scores (competitor_id, round_key, value, status, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(competitor_id, round_key) DO UPDATE SET
+         value = excluded.value,
+         status = excluded.status,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`,
+      [Number(competitor_id), round_key, finalValue, finalStatus, req.session.user.username, now]
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Full JSON Export / Import & Factory Reset ---
+app.get('/api/archive/export', requireAuth, async (req, res) => {
+  try {
+    const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
+    const settings = settingsRow ? JSON.parse(settingsRow.data) : DEFAULT_SETTINGS;
+    const teams = await allSql(`SELECT * FROM teams ORDER BY code ASC`);
+    const team_tiebreaks = await allSql(`SELECT * FROM team_tiebreaks`);
+    const competitors = await allSql(`SELECT * FROM competitors ORDER BY bib ASC`);
+    const scores = await allSql(`SELECT * FROM scores`);
+
+    const archive = {
+      format: 'PRIJEDOR_FAI_ACCURACY_ARCHIVE_V1',
+      exported_at: new Date().toISOString(),
+      exported_by: req.session.user.username,
+      settings,
+      teams,
+      team_tiebreaks,
+      competitors,
+      scores
+    };
+
+    res.json(archive);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/archive/import', requireAdmin, async (req, res) => {
+  try {
+    const archive = req.body;
+    if (!archive || archive.format !== 'PRIJEDOR_FAI_ACCURACY_ARCHIVE_V1') {
+      return res.status(400).json({ error: 'Invalid archive JSON format' });
+    }
+
+    await runSql(`DELETE FROM scores`);
+    await runSql(`DELETE FROM team_tiebreaks`);
+    await runSql(`DELETE FROM competitors`);
+    await runSql(`DELETE FROM teams`);
+
+    const mergedSettings = { ...DEFAULT_SETTINGS, ...(archive.settings || {}) };
+    await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(mergedSettings)]);
+
+    for (const t of archive.teams || []) {
+      await runSql(`INSERT INTO teams (id, code, name, nationality) VALUES (?, ?, ?, ?)`, [
+        t.id,
+        t.code,
+        t.name,
+        t.nationality || ''
+      ]);
+    }
+
+    for (const tb of archive.team_tiebreaks || []) {
+      await runSql(`INSERT INTO team_tiebreaks (team_id, tiebreak_score) VALUES (?, ?)`, [
+        tb.team_id,
+        tb.tiebreak_score
+      ]);
+    }
+
+    for (const c of archive.competitors || []) {
+      await runSql(
+        `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          c.id,
+          c.bib,
+          c.full_name,
+          c.dob,
+          c.sex,
+          c.nationality,
+          c.team_id || null,
+          c.age_cat_override || '',
+          c.tiebreak_score ?? null
+        ]
+      );
+    }
+
+    for (const s of archive.scores || []) {
+      await runSql(
+        `INSERT INTO scores (competitor_id, round_key, value, status, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [s.competitor_id, s.round_key, s.value, s.status, s.updated_by || '', s.updated_at || '']
+      );
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to import archive: ' + err.message });
+  }
+});
+
+app.post('/api/factory-reset', requireAdmin, async (req, res) => {
+  try {
+    await runSql(`DELETE FROM scores`);
+    await runSql(`DELETE FROM team_tiebreaks`);
+    await runSql(`DELETE FROM competitors`);
+    await runSql(`DELETE FROM teams`);
+    await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(DEFAULT_SETTINGS)]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Start Server
+initDb()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Prijedor Accuracy Cup server running at http://localhost:${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize database:', err);
+  });
+

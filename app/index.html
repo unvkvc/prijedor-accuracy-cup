@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AccLndSys—AKPrijedor</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <section id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="login-crest">
+        <img id="login-logo-img" src="default-logo.png" alt="Club Logo" onerror="this.style.display='none'" />
+      </div>
+      <h1 id="login-meet-title">Prijedor Open Cup</h1>
+      <p class="subtitle">FAI Accuracy Landing Results &amp; Bulletin System</p>
+      <form id="login-form">
+        <div class="form-group">
+          <label for="login-username">Username</label>
+          <input type="text" id="login-username" required autocomplete="username" placeholder="Enter username" />
+        </div>
+        <div class="form-group">
+          <label for="login-password">Password</label>
+          <input type="password" id="login-password" required autocomplete="current-password" placeholder="Enter password" />
+        </div>
+        <div id="login-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+      <p class="login-hint">Default admin on first launch: <strong>admin</strong> / <strong>admin123</strong></p>
+    </div>
+  </section>
+
+  <!-- MAIN APPLICATION VIEW -->
+  <div id="app-view" class="hidden">
+    <header class="topbar no-print">
+      <div class="topbar-brand">
+        <img id="header-logo-img" src="default-logo.png" alt="Event Logo" class="topbar-logo" onerror="this.style.display='none'" />
+        <div>
+          <h1 id="header-meet-title">Prijedor Open Cup</h1>
+          <span id="header-meet-subtitle" class="topbar-sub">Aeroklub "Prijedor" — FAI Rules</span>
+        </div>
+      </div>
+
+      <nav class="topbar-nav" id="main-nav">
+        <button class="nav-btn active" data-tab="tab-scoring">Score Entry</button>
+        <button class="nav-btn" data-tab="tab-bulletins">Standings &amp; Bulletins</button>
+        <button class="nav-btn admin-only" data-tab="tab-competitors">Teams &amp; Competitors</button>
+        <button class="nav-btn admin-only" data-tab="tab-settings">Event Settings</button>
+        <button class="nav-btn admin-only" data-tab="tab-users">Users</button>
+        <button class="nav-btn" data-tab="tab-archive">Archive &amp; Backup</button>
+      </nav>
+
+        <div class="topbar-user">
+            <button id="sunlight-toggle-btn" class="btn btn-ghost btn-sm" title="Toggle High-Contrast Sunlight Mode">☀ Sunlight Mode</button>
+            <div class="user-badge">
+                <span id="current-user-name">User</span>
+                <span id="current-user-role" class="role-pill">USER</span>
+            </div>
+            <button id="logout-btn" class="btn btn-ghost btn-sm">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+      <div id="toast" class="toast hidden no-print"></div>
+
+      <!-- TAB 1: SCORE ENTRY -->
+      <section id="tab-scoring" class="tab-panel active no-print">
+        <div class="panel-header">
+          <div>
+            <h2>Jump Score Entry</h2>
+            <p class="muted">Enter FAI centimeters (0–16), Re-Jump (RJ), or Disqualification (DQ = 16 cm).</p>
+          </div>
+          <div class="round-controls">
+            <label for="score-round-select">Active Round:</label>
+            <select id="score-round-select"></select>
+            <span id="round-lock-badge" class="status-pill unlocked">OPEN</span>
+            <button id="toggle-round-lock-btn" class="btn btn-secondary btn-sm admin-only">Lock Round</button>
+          </div>
+        </div>
+
+        <div class="quick-entry-bar card">
+          <div class="quick-entry-title">Quick Pad Entry</div>
+          <form id="quick-score-form" class="quick-form">
+            <div class="form-group">
+              <label for="qe-bib">Competitor #</label>
+              <input type="text" id="qe-bib" placeholder="e.g. A1" required />
+            </div>
+            <div class="form-group">
+              <label for="qe-status">Status</label>
+              <select id="qe-status">
+                <option value="VALID">Valid Score (0–16 cm)</option>
+                <option value="RJ">RJ (Re-Jump / Wind &gt; 7m/s)</option>
+                <option value="DQ">DQ (16 cm)</option>
+                <option value="CLEAR">Clear Entry</option>
+              </select>
+            </div>
+            <div class="form-group" id="qe-val-wrap">
+              <label for="qe-value">Result (cm)</label>
+              <input type="number" id="qe-value" min="0" max="16" step="1" placeholder="0 - 16" />
+            </div>
+            <button type="submit" class="btn btn-primary">Record Jump</button>
+          </form>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-toolbar">
+            <input type="text" id="score-search" placeholder="Filter by bib, name, or team..." />
+            <span id="round-progress-info" class="muted"></span>
+          </div>
+          <div class="table-responsive">
+            <table class="data-table" id="score-entry-table">
+              <thead>
+                <tr>
+                  <th>Bib</th>
+                  <th>Competitor</th>
+                  <th>Team</th>
+                  <th>Nat</th>
+                  <th>Cat</th>
+                  <th>Round Result</th>
+                  <th>Quick Action</th>
+                </tr>
+              </thead>
+              <tbody id="score-entry-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: STANDINGS & PRINTABLE BULLETINS -->
+      <section id="tab-bulletins" class="tab-panel">
+        <div class="panel-header no-print">
+          <div>
+            <h2>Standings &amp; Official Bulletins</h2>
+            <p class="muted">Select category and bulletin stage, then export clean A4 PDF printout.</p>
+          </div>
+          <div class="bulletin-actions">
+            <button id="print-bulletin-btn" class="btn btn-primary">Print / Export PDF</button>
+          </div>
+        </div>
+
+        <div class="card filter-bar no-print">
+          <div class="form-group">
+            <label for="bulletin-category">Category / Standings</label>
+            <select id="bulletin-category"></select>
+          </div>
+          <div class="form-group">
+            <label for="bulletin-through-round">Through Round</label>
+            <select id="bulletin-through-round"></select>
+          </div>
+          <div class="form-group">
+            <label for="bulletin-no">Bulletin Label</label>
+            <input type="text" id="bulletin-no" value="Bulletin No. 1" placeholder="e.g. Bulletin No. 3 / Final Results" />
+          </div>
+          <div class="form-group">
+            <label for="bulletin-status">Document Status</label>
+            <select id="bulletin-status">
+              <option value="PROVISIONAL">PROVISIONAL</option>
+              <option value="OFFICIAL">OFFICIAL</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- PRINTABLE SHEET -->
+        <div id="printable-bulletin" class="print-sheet">
+          <div class="print-header">
+            <img id="print-logo-img" src="default-logo.png" alt="Logo" class="print-logo" onerror="this.style.display='none'" />
+            <div class="print-title-block">
+              <h1 id="print-meet-title">Prijedor Open Cup</h1>
+              <div id="print-meet-subtitle" class="print-sub">Aeroklub "Prijedor" — Urije Airfield</div>
+              <div id="print-meet-meta" class="print-meta">FAI Accuracy Landing Rules</div>
+            </div>
+            <div class="print-stamp-box">
+              <div id="print-bulletin-label" class="print-bulletin-no">Bulletin No. 1</div>
+              <div id="print-status-stamp" class="print-stamp">PROVISIONAL</div>
+            </div>
+          </div>
+
+          <div class="print-category-banner">
+            <h2 id="print-category-title">Individual Overall Standings</h2>
+            <span id="print-round-scope">After Round 1</span>
+          </div>
+
+          <div id="bulletin-table-container"></div>
+
+          <div class="print-footer">
+            <div class="sig-block">
+              <div class="sig-line"></div>
+              <div class="sig-label">Chief Judge: <span id="print-chief-judge">____________________</span></div>
+            </div>
+            <div class="print-timestamp" id="print-timestamp"></div>
+            <div class="sig-block">
+              <div class="sig-line"></div>
+              <div class="sig-label">Event Director: <span id="print-meet-director">____________________</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <!-- TAB 3: TEAMS & COMPETITORS (ADMIN ONLY) -->
+      <section id="tab-competitors" class="tab-panel admin-only no-print">
+        <div class="panel-header">
+          <div>
+            <h2>Teams &amp; Competitors</h2>
+            <p class="muted">Register 5-person teams (A, B, C...) and competitors (A1–A5, B1–B5, or solo bibs).</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <!-- Teams Card -->
+          <div class="card">
+            <h3>Register / Edit Team</h3>
+            <form id="team-form" class="stacked-form">
+              <input type="hidden" id="team-edit-id" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="team-code">Team Code *</label>
+                  <input type="text" id="team-code" maxlength="4" placeholder="A" required />
+                </div>
+                <div class="form-group">
+                  <label for="team-nat">Nationality (IOC)</label>
+                  <input type="text" id="team-nat" maxlength="3" placeholder="BIH" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="team-name">Team Name *</label>
+                <input type="text" id="team-name" placeholder="Aeroklub Prijedor 1" required />
+              </div>
+              <div class="form-group" id="team-tb-group" style="display:none;">
+                <label for="team-tiebreak">Team Tie-Break Jump (cm, optional)</label>
+                <input type="number" id="team-tiebreak" min="0" max="16" placeholder="Leave blank if none" />
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="team-submit-btn">Add Team</button>
+                <button type="button" class="btn btn-ghost hidden" id="team-cancel-btn">Cancel</button>
+              </div>
+            </form>
+
+            <hr class="divider" />
+            <h4>Registered Teams</h4>
+            <div class="table-responsive">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Code</th>
+                    <th>Team Name</th>
+                    <th>Nat</th>
+                    <th>Members</th>
+                    <th>TB</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="teams-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Competitors Card -->
+          <div class="card">
+            <h3>Register / Edit Competitor</h3>
+            <form id="comp-form" class="stacked-form">
+              <input type="hidden" id="comp-edit-id" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="comp-team">Team (or Solo)</label>
+                  <select id="comp-team">
+                    <option value="">-- Solo / Individual Only --</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="comp-bib">Competitor # *</label>
+                  <input type="text" id="comp-bib" placeholder="A1" required />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="comp-name">Full Name *</label>
+                <input type="text" id="comp-name" placeholder="First and Last Name" required />
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="comp-dob">DOB (dd/mm/yyyy) *</label>
+                  <input type="text" id="comp-dob" placeholder="15/06/1995" pattern="\d{2}/\d{2}/\d{4}" required />
+                </div>
+                <div class="form-group">
+                  <label for="comp-sex">Sex *</label>
+                  <select id="comp-sex" required>
+                    <option value="M">Male (M)</option>
+                    <option value="F">Female (F)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="comp-nat">Nationality *</label>
+                  <input type="text" id="comp-nat" maxlength="3" placeholder="BIH" required />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="comp-age-override">Age Category Override</label>
+                  <select id="comp-age-override">
+                    <option value="">Auto (from DOB)</option>
+                    <option value="Junior">Force Junior</option>
+                    <option value="Senior">Force Senior</option>
+                    <option value="Master">Force Master</option>
+                  </select>
+                </div>
+                <div class="form-group" id="comp-tb-group" style="display:none;">
+                  <label for="comp-tiebreak">Tie-Break Jump (cm)</label>
+                  <input type="number" id="comp-tiebreak" min="0" max="16" placeholder="Optional" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="comp-submit-btn">Add Competitor</button>
+                <button type="button" class="btn btn-ghost hidden" id="comp-cancel-btn">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-toolbar">
+            <h3>All Registered Competitors (<span id="comp-total-count">0</span>)</h3>
+            <input type="text" id="comp-search" placeholder="Search competitors..." />
+          </div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Bib</th>
+                  <th>Full Name</th>
+                  <th>DOB</th>
+                  <th>Age Cat</th>
+                  <th>Sex</th>
+                  <th>Nat</th>
+                  <th>Team</th>
+                  <th>TB</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="competitors-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MEET SETTINGS (ADMIN ONLY) -->
+      <section id="tab-settings" class="tab-panel admin-only no-print">
+        <div class="panel-header">
+          <div>
+            <h2>Event Configuration &amp; FAI Rules</h2>
+            <p class="muted">Configure meet title, event logo, round counts, weather cuts, finals %, age cutoffs, and active categories.</p>
+          </div>
+        </div>
+
+        <form id="settings-form" class="settings-grid">
+          <div class="card">
+            <h3>1. Event Identity &amp; Logotip</h3>
+            <div class="form-group">
+              <label for="set-title">Event Title *</label>
+              <input type="text" id="set-title" required />
+            </div>
+            <div class="form-group">
+              <label for="set-subtitle">Subtitle / Organizer</label>
+              <input type="text" id="set-subtitle" />
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-location">Location / Airfield</label>
+                <input type="text" id="set-location" />
+              </div>
+              <div class="form-group">
+                <label for="set-dates">Date(s)</label>
+                <input type="text" id="set-dates" />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-chief-judge">Chief Judge (Printout Footer)</label>
+                <input type="text" id="set-chief-judge" />
+              </div>
+              <div class="form-group">
+                <label for="set-meet-director">Event Director (Printout Footer)</label>
+                <input type="text" id="set-meet-director" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="set-logo-file">Event Logo / Crest (PNG, JPG, SVG)</label>
+              <div class="logo-upload-box">
+                <img id="settings-logo-preview" src="default-logo.png" alt="Logo Preview" onerror="this.style.display='none'" />
+                <div>
+                  <input type="file" id="set-logo-file" accept="image/*" />
+                  <button type="button" id="reset-logo-btn" class="btn btn-ghost btn-sm" style="margin-top:6px;">Use Default Club Crest</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>2. Rounds, Weather Cuts &amp; Finals</h3>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-planned-rounds">Planned Qual. Rounds (Max 8)</label>
+                <input type="number" id="set-planned-rounds" min="1" max="8" required />
+              </div>
+              <div class="form-group">
+                <label for="set-active-rounds">Active Qual. Rounds (Weather Cut)</label>
+                <input type="number" id="set-active-rounds" min="1" max="8" required />
+              </div>
+            </div>
+            <p class="hint-text">Reduce "Active Qual. Rounds" (e.g. from 8 to 5) if weather forces fewer jumps before Semi-Final/Final.</p>
+
+            <div class="checkbox-row">
+              <label><input type="checkbox" id="set-enable-sf" /> Enable Semi-Final (SF)</label>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-sf-percent">SF Advancement (%)</label>
+                <input type="number" id="set-sf-percent" min="1" max="100" value="25" />
+              </div>
+              <div class="form-group">
+                <label for="set-sf-override">SF Exact Count Override (optional)</label>
+                <input type="number" id="set-sf-override" min="1" placeholder="Auto from %" />
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label><input type="checkbox" id="set-enable-f" /> Enable Final (F)</label>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-f-percent">Final Advancement (%)</label>
+                <input type="number" id="set-f-percent" min="1" max="100" value="10" />
+              </div>
+              <div class="form-group">
+                <label for="set-f-override">Final Exact Count Override (optional)</label>
+                <input type="number" id="set-f-override" min="1" placeholder="Auto from %" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>3. Team Variation &amp; Age Cutoffs</h3>
+            <div class="form-group">
+              <label for="set-team-mode">Team Round Scoring Rule</label>
+              <select id="set-team-mode">
+                <option value="best4">Best 4 of 5 Results Count (Drop Worst)</option>
+                <option value="all5">All Team Members' Results Count (No Drop)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="set-junior-max">Junior Max Age (Calendar Year)</label>
+                <input type="number" id="set-junior-max" min="14" max="30" value="24" />
+              </div>
+              <div class="form-group">
+                <label for="set-master-min">Master Min Age (Calendar Year)</label>
+                <input type="number" id="set-master-min" min="35" max="70" value="50" />
+              </div>
+            </div>
+            <p class="hint-text">Competitors between Junior Max Age and Master Min Age are automatically classified as Senior.</p>
+          </div>
+
+          <div class="card">
+            <h3>4. Active Competition Categories</h3>
+            <p class="hint-text">Checked categories appear in Standings &amp; Official Bulletins.</p>
+            <div class="checkbox-list">
+              <label><input type="checkbox" id="set-cat-ind" /> Individual Overall (All Competitors)</label>
+              <label><input type="checkbox" id="set-cat-team" /> Team Overall (All Registered Teams)</label>
+              <label><input type="checkbox" id="set-cat-female" /> Female Individual</label>
+              <label><input type="checkbox" id="set-cat-male" /> Male Individual</label>
+              <label><input type="checkbox" id="set-cat-junior" /> Junior Category</label>
+              <label><input type="checkbox" id="set-cat-senior" /> Senior Category</label>
+              <label><input type="checkbox" id="set-cat-master" /> Master Category</label>
+              <label><input type="checkbox" id="set-cat-nat" /> Nationality Filter Standings</label>
+            </div>
+            <div class="form-group" style="margin-top:8px;">
+              <label for="set-nat-filter">Default Nationality Code (e.g. BIH)</label>
+              <input type="text" id="set-nat-filter" maxlength="3" placeholder="BIH" />
+            </div>
+          </div>
+
+          <div class="settings-footer-bar">
+            <button type="submit" class="btn btn-primary btn-lg">Save Event Configuration</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- TAB 5: USER MANAGEMENT (ADMIN ONLY) -->
+      <section id="tab-users" class="tab-panel admin-only no-print">
+        <div class="panel-header">
+          <div>
+            <h2>User Accounts</h2>
+            <p class="muted">Create operator accounts for score entry &amp; printing, or additional administrators.</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Create New User</h3>
+            <form id="user-create-form" class="stacked-form">
+              <div class="form-group">
+                <label for="new-user-username">Username *</label>
+                <input type="text" id="new-user-username" required />
+              </div>
+              <div class="form-group">
+                <label for="new-user-fullname">Full Name *</label>
+                <input type="text" id="new-user-fullname" required />
+              </div>
+              <div class="form-group">
+                <label for="new-user-password">Password *</label>
+                <input type="password" id="new-user-password" required />
+              </div>
+              <div class="form-group">
+                <label for="new-user-role">Role *</label>
+                <select id="new-user-role">
+                  <option value="user">User (Score Entry &amp; Bulletins)</option>
+                  <option value="admin">Admin (Full Control)</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary">Create Account</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Existing Accounts</h3>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Username</th>
+                    <th>Full Name</th>
+                    <th>Role</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: ARCHIVE, JSON BACKUP & FACTORY RESET -->
+      <section id="tab-archive" class="tab-panel no-print">
+        <div class="panel-header">
+          <div>
+            <h2>Archive, JSON Backup &amp; New Meet Reset</h2>
+            <p class="muted">Export complete competition records (including logo, rules, competitors &amp; scores) for permanent archiving.</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Export Competition Archive (.JSON)</h3>
+            <p class="muted">Available to all logged-in users. Downloads a single self-contained file that can be restored anytime later to reprint official bulletins.</p>
+            <button id="export-json-btn" class="btn btn-primary" style="margin-top:12px;">Download Full JSON Backup</button>
+          </div>
+
+          <div class="card admin-only">
+            <h3>Import / Restore Archive (.JSON)</h3>
+            <p class="muted">Admin only. Replaces current meet data with a previously exported JSON archive.</p>
+            <div class="form-group" style="margin-top:12px;">
+              <input type="file" id="import-json-file" accept=".json,application/json" />
+            </div>
+            <button id="import-json-btn" class="btn btn-secondary">Restore Selected Archive</button>
+          </div>
+        </div>
+
+        <div class="card danger-card admin-only" style="margin-top:20px;">
+          <h3>Factory Reset — Start New Competition</h3>
+          <p class="muted">Admin only. Permanently clears all teams, competitors, scores, and custom event logo to prepare for a new meet. User login accounts are preserved. <strong>Always export a JSON backup first!</strong></p>
+          <button id="factory-reset-btn" class="btn btn-danger" style="margin-top:12px;">Factory Reset for New Meet</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
