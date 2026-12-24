@@ -29,7 +29,7 @@ const db = new sqlite3.Database(DB_PATH, (err) => {
   else console.log('Connected to SQLite database:', DB_PATH);
 });
 
-function runSql(sql, params = []) {
+function runSql(sql, params = []) { //comment
   return new Promise((resolve, reject) => {
     db.run(sql, params, function (err) {
       if (err) reject(err);
