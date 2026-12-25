@@ -61,6 +61,100 @@ function isValidTeamId(value) {
     && Number.isSafeInteger(Number(value)) && Number(value) > 0;
 }
 
+const TEAM_NUMBER_PATTERN = /^[1-9]\d{0,3}$/;
+const BIB_PATTERN = /^[1-9]\d{0,3}[A-E]$/;
+const TEAM_SLOTS = ['A', 'B', 'C', 'D', 'E'];
+
+// Convert the old A/A1 convention to 1/1A without changing database IDs.
+// Reserve valid existing numbers and positions first, so they are not moved.
+function normalizeNumbering(teams, competitors) {
+  const convertedTeams = teams.map(t => ({ ...t, code: String(t.code ?? '').trim().toUpperCase() }));
+  const convertedCompetitors = competitors.map(c => ({ ...c }));
+  const usedNumbers = new Set(convertedTeams.filter(t => TEAM_NUMBER_PATTERN.test(t.code)).map(t => t.code));
+  let nextNumber = 1;
+  const teamNumbers = new Map();
+  for (const team of convertedTeams) {
+    const oldCode = team.code;
+    if (!TEAM_NUMBER_PATTERN.test(oldCode)) {
+      const preferred = /^[A-Z]$/.test(oldCode) ? String(oldCode.charCodeAt(0) - 64) : '';
+      if (preferred && !usedNumbers.has(preferred)) {
+        team.code = preferred;
+      } else {
+        while (usedNumbers.has(String(nextNumber))) nextNumber++;
+        if (nextNumber > 9999) throw new Error('No available team number');
+        team.code = String(nextNumber++);
+      }
+      usedNumbers.add(team.code);
+    }
+    teamNumbers.set(Number(team.id), { oldCode, code: team.code });
+  }
+  for (const [teamId, { oldCode, code }] of teamNumbers) {
+    const members = convertedCompetitors.filter(c => c.team_id != null && Number(c.team_id) === teamId);
+    if (members.length > 5) throw new Error(`Team ${oldCode} has more than five competitors`);
+    const usedSlots = new Set();
+    const pending = [];
+    function assign(member, slot) {
+      if (!TEAM_SLOTS.includes(slot) || usedSlots.has(slot)) return false;
+      member.bib = code + slot;
+      usedSlots.add(slot);
+      return true;
+    }
+    for (const member of members) {
+      const bib = String(member.bib ?? '').trim().toUpperCase();
+      if (bib.startsWith(code) && bib.length === code.length + 1 && assign(member, bib.slice(-1))) continue;
+      pending.push(member);
+    }
+    const remaining = [];
+    for (const member of pending) {
+      const bib = String(member.bib ?? '').trim().toUpperCase();
+      const suffix = bib.startsWith(oldCode) ? bib.slice(oldCode.length) : '';
+      const slot = /^[1-5]$/.test(suffix) ? TEAM_SLOTS[Number(suffix) - 1] : suffix;
+      if (!assign(member, slot)) remaining.push(member);
+    }
+    for (const member of remaining) {
+      assign(member, TEAM_SLOTS.find(slot => !usedSlots.has(slot)));
+    }
+  }
+  // Unassigned legacy competitors keep their original bib until the admin
+  // chooses a team. Never silently create duplicate bibs.
+  const bibs = new Set();
+  for (const member of convertedCompetitors) {
+    if (bibs.has(member.bib)) throw new Error(`Duplicate bib after numbering conversion: ${member.bib}`);
+    bibs.add(member.bib);
+  }
+  return { teams: convertedTeams, competitors: convertedCompetitors };
+}
+
+async function migrateNumbering() {
+  await runSql('BEGIN IMMEDIATE');
+  try {
+    const teams = await allSql('SELECT id, code FROM teams ORDER BY id');
+    const competitors = await allSql('SELECT id, bib, team_id FROM competitors ORDER BY id');
+    const converted = normalizeNumbering(teams, competitors);
+    const oldCodes = new Map(teams.map(t => [t.id, t.code]));
+    const oldBibs = new Map(competitors.map(c => [c.id, c.bib]));
+    const changedTeams = converted.teams.filter(t => oldCodes.get(t.id) !== t.code);
+    const changedMembers = converted.competitors.filter(c => oldBibs.get(c.id) !== c.bib);
+    // Temporary unique bibs avoid collisions during a multi-row renumber.
+    for (const c of changedMembers) {
+      await runSql('UPDATE competitors SET bib = ? WHERE id = ?', [`__bib_${crypto.randomUUID()}`, c.id]);
+    }
+    for (const t of changedTeams) {
+      await runSql('UPDATE teams SET code = ? WHERE id = ?', [t.code, t.id]);
+    }
+    for (const c of changedMembers) {
+      await runSql('UPDATE competitors SET bib = ? WHERE id = ?', [c.bib, c.id]);
+    }
+    await runSql('COMMIT');
+    if (changedTeams.length || changedMembers.length) {
+      console.log(`Updated numbering for ${changedTeams.length} teams and ${changedMembers.length} competitors; scores unchanged.`);
+    }
+  } catch (err) {
+    await runSql('ROLLBACK');
+    throw err;
+  }
+}
+
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${hash}`;
@@ -217,6 +311,60 @@ async function initDb() {
     )
   `);
 
+  // Run before installing the numbering guards and before accepting requests.
+  await migrateNumbering();
+
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS teams_number_insert
+    BEFORE INSERT ON teams
+    WHEN NEW.code NOT GLOB '[1-9]*' OR NEW.code GLOB '*[^0-9]*' OR length(NEW.code) > 4
+    BEGIN
+      SELECT RAISE(ABORT, 'Team number must be a positive integer');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS teams_number_update
+    BEFORE UPDATE OF code ON teams
+    WHEN NEW.code NOT GLOB '[1-9]*' OR NEW.code GLOB '*[^0-9]*' OR length(NEW.code) > 4
+    BEGIN
+      SELECT RAISE(ABORT, 'Team number must be a positive integer');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_bib_insert
+    BEFORE INSERT ON competitors
+    WHEN EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM teams WHERE id = NEW.team_id
+          AND NEW.bib IN (code||'A', code||'B', code||'C', code||'D', code||'E')
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'Bib must match the team number followed by A-E');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_bib_update
+    BEFORE UPDATE OF bib, team_id ON competitors
+    WHEN EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM teams WHERE id = NEW.team_id
+          AND NEW.bib IN (code||'A', code||'B', code||'C', code||'D', code||'E')
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'Bib must match the team number followed by A-E');
+    END
+  `);
+  // Renumber a team's competitors atomically with the team itself.
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS teams_renumber_bibs
+    AFTER UPDATE OF code ON teams
+    WHEN NEW.code <> OLD.code
+    BEGIN
+      UPDATE competitors SET bib = NEW.code || substr(bib, -1)
+      WHERE team_id = NEW.id;
+    END
+  `);
+
   // Seed default admin if no users exist
   const userCount = await getSql(`SELECT COUNT(*) AS cnt FROM users`);
   if (userCount.cnt === 0) {
@@ -361,7 +509,7 @@ app.get('/api/teams', requireAuth, async (req, res) => {
       SELECT t.*, tt.tiebreak_score
       FROM teams t
       LEFT JOIN team_tiebreaks tt ON tt.team_id = t.id
-      ORDER BY t.code ASC
+      ORDER BY CAST(t.code AS INTEGER), t.code ASC
     `);
     res.json(teams);
   } catch (err) {
@@ -372,16 +520,17 @@ app.get('/api/teams', requireAuth, async (req, res) => {
 app.post('/api/teams', requireAdmin, async (req, res) => {
   try {
     const { code, name, nationality } = req.body;
-    if (!code || !name) {
-      return res.status(400).json({ error: 'Team code and name are required' });
+    const number = String(code ?? '').trim();
+    if (!TEAM_NUMBER_PATTERN.test(number) || !name) {
+      return res.status(400).json({ error: 'A positive team number and team name are required' });
     }
     const result = await runSql(
       `INSERT INTO teams (code, name, nationality) VALUES (?, ?, ?)`,
-      [code.trim().toUpperCase(), name.trim(), (nationality || '').trim().toUpperCase()]
+      [number, name.trim(), (nationality || '').trim().toUpperCase()]
     );
     res.json({ id: result.lastID });
   } catch (err) {
-    res.status(400).json({ error: 'Team code already exists or invalid data' });
+    res.status(400).json({ error: 'Team number already exists or invalid data' });
   }
 });
 
@@ -389,9 +538,13 @@ app.put('/api/teams/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { code, name, nationality, tiebreak_score } = req.body;
+    const number = String(code ?? '').trim();
+    if (!TEAM_NUMBER_PATTERN.test(number) || !name) {
+      return res.status(400).json({ error: 'A positive team number and team name are required' });
+    }
     await runSql(
       `UPDATE teams SET code = ?, name = ?, nationality = ? WHERE id = ?`,
-      [code.trim().toUpperCase(), name.trim(), (nationality || '').trim().toUpperCase(), id]
+      [number, name.trim(), (nationality || '').trim().toUpperCase(), id]
     );
     if (tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined) {
       await runSql(`DELETE FROM team_tiebreaks WHERE team_id = ?`, [id]);
@@ -404,6 +557,9 @@ app.put('/api/teams/:id', requireAdmin, async (req, res) => {
     }
     res.json({ ok: true });
   } catch (err) {
+    if (err.message.includes('UNIQUE constraint failed')) {
+      return res.status(400).json({ error: 'Team number or resulting bib already exists' });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -427,7 +583,7 @@ app.get('/api/competitors', requireAuth, async (req, res) => {
       SELECT c.*, t.code AS team_code, t.name AS team_name
       FROM competitors c
       LEFT JOIN teams t ON c.team_id = t.id
-      ORDER BY c.bib ASC
+      ORDER BY CAST(t.code AS INTEGER), c.bib ASC
     `);
     res.json(rows);
   } catch (err) {
@@ -443,6 +599,9 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
     }
     if (!isValidTeamId(team_id)) {
       return res.status(400).json({ error: 'Select a team for this competitor' });
+    }
+    if (typeof bib !== 'string' || !BIB_PATTERN.test(bib.trim().toUpperCase())) {
+      return res.status(400).json({ error: 'Bib must be a team number followed by A-E (e.g. 1A)' });
     }
     const result = await runSql(
       `INSERT INTO competitors (bib, full_name, dob, sex, nationality, team_id, age_cat_override)
@@ -462,6 +621,9 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
     if (err.message.includes('A valid team is required')) {
       return res.status(400).json({ error: 'Select an existing team for this competitor' });
     }
+    if (err.message.includes('Bib must match the team number')) {
+      return res.status(400).json({ error: 'Bib must match the selected team number followed by A-E' });
+    }
     if (err.message.includes('A team can have at most 5 competitors')) {
       return res.status(400).json({ error: 'This team already has 5 competitors' });
     }
@@ -475,6 +637,9 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
     const { bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score } = req.body;
     if (!isValidTeamId(team_id)) {
       return res.status(400).json({ error: 'Select a team for this competitor' });
+    }
+    if (typeof bib !== 'string' || !BIB_PATTERN.test(bib.trim().toUpperCase())) {
+      return res.status(400).json({ error: 'Bib must be a team number followed by A-E (e.g. 1A)' });
     }
     const tb =
       tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined
@@ -501,6 +666,9 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
   } catch (err) {
     if (err.message.includes('A valid team is required')) {
       return res.status(400).json({ error: 'Select an existing team for this competitor' });
+    }
+    if (err.message.includes('Bib must match the team number')) {
+      return res.status(400).json({ error: 'Bib must match the selected team number followed by A-E' });
     }
     if (err.message.includes('A team can have at most 5 competitors')) {
       return res.status(400).json({ error: 'This team already has 5 competitors' });
@@ -587,9 +755,9 @@ app.get('/api/archive/export', requireAuth, async (req, res) => {
   try {
     const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
     const settings = settingsRow ? JSON.parse(settingsRow.data) : DEFAULT_SETTINGS;
-    const teams = await allSql(`SELECT * FROM teams ORDER BY code ASC`);
+    const teams = await allSql(`SELECT * FROM teams ORDER BY CAST(code AS INTEGER), code ASC`);
     const team_tiebreaks = await allSql(`SELECT * FROM team_tiebreaks`);
-    const competitors = await allSql(`SELECT * FROM competitors ORDER BY bib ASC`);
+    const competitors = await allSql(`SELECT * FROM competitors ORDER BY CAST(bib AS INTEGER), bib ASC`);
     const scores = await allSql(`SELECT * FROM scores`);
 
     const archive = {
@@ -648,6 +816,18 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
       teamSizes.set(teamId, size);
     }
 
+    // Older archives used letter team codes and numeric member positions.
+    // Convert and validate them before removing anything from the database.
+    let numberedArchive;
+    try {
+      numberedArchive = normalizeNumbering(archive.teams || [], archive.competitors || []);
+      if (new Set(numberedArchive.teams.map(t => t.code)).size !== numberedArchive.teams.length) {
+        throw new Error('Duplicate team numbers in archive');
+      }
+    } catch (err) {
+      return res.status(400).json({ error: 'Invalid archive numbering: ' + err.message });
+    }
+
     await runSql(`DELETE FROM scores`);
     await runSql(`DELETE FROM team_tiebreaks`);
     await runSql(`DELETE FROM competitors`);
@@ -656,7 +836,7 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
     const mergedSettings = { ...DEFAULT_SETTINGS, ...(archive.settings || {}) };
     await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(mergedSettings)]);
 
-    for (const t of archive.teams || []) {
+    for (const t of numberedArchive.teams) {
       await runSql(`INSERT INTO teams (id, code, name, nationality) VALUES (?, ?, ?, ?)`, [
         t.id,
         t.code,
@@ -672,7 +852,7 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
       ]);
     }
 
-    for (const c of archive.competitors || []) {
+    for (const c of numberedArchive.competitors) {
       await runSql(
         `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

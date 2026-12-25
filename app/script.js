@@ -9,6 +9,17 @@ const state = {
   activeTab: 'tab-scoring'
 };
 
+const TEAM_SLOTS = ['A', 'B', 'C', 'D', 'E'];
+
+function compareNumbers(a, b) {
+  return String(a).localeCompare(String(b), undefined, { numeric: true });
+}
+
+function availableTeamBibs(team, excludeId = null) {
+  const usedBibs = new Set(state.competitors.filter(c => c.id !== excludeId).map(c => c.bib.toUpperCase()));
+  return TEAM_SLOTS.map(slot => String(team.code) + slot).filter(bib => !usedBibs.has(bib));
+}
+
 // --- API HELPER ---
 async function api(url, options = {}) {
   const opts = {
@@ -249,7 +260,7 @@ function computeIndividualStandings(roundKeysSubset) {
       if (vA !== vB) return vA - vB;
     }
 
-    return a.comp.bib.localeCompare(b.comp.bib);
+    return compareNumbers(a.comp.bib, b.comp.bib);
   });
 
   // Assign ranks (shared rank if completely tied)
@@ -286,20 +297,20 @@ function computeTeamStandings(qualRoundKeys) {
   const teamRows = state.teams.map((team) => {
     const members = state.competitors
       .filter((c) => c.team_id === team.id)
-      .sort((a, b) => a.bib.localeCompare(b.bib));
+      .sort((a, b) => compareNumbers(a.bib, b.bib));
 
     // Empty scoring positions are not individual competitors.
-    const positions = [
-      ...members,
-      ...Array.from({ length: Math.max(0, 5 - members.length) }, (_, i) => ({
+    const slots = TEAM_SLOTS.map(slot => String(team.code) + slot);
+    const positions = slots.map((bib, i) =>
+      members.find(m => m.bib === bib) || {
         id: `vacant-${i + 1}`,
-        bib: '',
-        full_name: `Empty position ${members.length + i + 1}`,
+        bib,
+        full_name: `Empty position ${TEAM_SLOTS[i]}`,
         nationality: '',
         isVacant: true
-      }))
-    ];
-    const invalidTeamSize = members.length > 5;
+      }
+    );
+    const invalidTeamSize = members.length > 5 || members.some(m => !slots.includes(m.bib));
     let grandTotal = 0;
     let completedRounds = 0;
     const roundTotals = {};
@@ -372,7 +383,7 @@ function computeTeamStandings(qualRoundKeys) {
       if (vA !== vB) return vA - vB;
     }
 
-    return a.team.code.localeCompare(b.team.code);
+    return compareNumbers(a.team.code, b.team.code);
   });
 
   let currentRank = 1;
@@ -633,7 +644,7 @@ function renderBulletin() {
         <tr class="team-header-row">
           <td>${row.rank}</td>
           <td><strong>${escapeHtml(row.team.code)}</strong></td>
-          <td class="left" colspan="${qualOnly.length + 3}"><strong>${escapeHtml(row.team.name)}</strong>${row.invalidTeamSize ? ' — Too many competitors (maximum 5)' : ''}</td>
+          <td class="left" colspan="${qualOnly.length + 3}"><strong>${escapeHtml(row.team.name)}</strong>${row.invalidTeamSize ? ' — Invalid team positions or more than 5 competitors' : ''}</td>
           <td class="total-cell">${row.completedRounds > 0 ? String(row.grandTotal).padStart(2, '0') : '—'}</td>
         </tr>
       `;
@@ -1135,22 +1146,24 @@ function bindStaticEvents() {
     window.print();
   });
 
-  // Auto-suggest next Bib (e.g. A1..A5) when selecting a Team
+  // Auto-suggest the first free position (e.g. 1A..1E).
   document.getElementById('comp-team').addEventListener('change', (e) => {
-    if (document.getElementById('comp-edit-id').value) return;
+    const editId = Number(document.getElementById('comp-edit-id').value) || null;
+    const bibInput = document.getElementById('comp-bib');
     const teamId = Number(e.target.value);
+    bibInput.value = '';
     if (!teamId) return;
     const team = state.teams.find((t) => t.id === teamId);
     if (!team) return;
-    const existing = state.competitors.filter((c) => c.team_id === teamId).map((c) => c.bib);
-    for (let slot = 1; slot <= 5; slot++) {
-      const candidate = `${team.code}${slot}`;
-      if (!existing.includes(candidate)) {
-        document.getElementById('comp-bib').value = candidate;
-        break;
-      }
+    const available = availableTeamBibs(team, editId);
+    const existing = state.competitors.find(c => c.id === editId);
+    if (existing && existing.team_id === teamId && available.includes(existing.bib)) {
+      bibInput.value = existing.bib;
+    } else {
+      bibInput.value = available[0] || '';
     }
-    if (team.nationality) {
+    if (!available.length) return showToast('This team already has 5 competitors.', true);
+    if (!editId && team.nationality) {
       document.getElementById('comp-nat').value = team.nationality;
     }
   });
@@ -1189,9 +1202,14 @@ function bindStaticEvents() {
     if (!teamId || !state.teams.some((t) => String(t.id) === teamId)) {
       return showToast('Select a team for this competitor first.', true);
     }
+    const team = state.teams.find(t => String(t.id) === teamId);
+    const bib = document.getElementById('comp-bib').value.trim().toUpperCase();
+    if (!availableTeamBibs(team, Number(editId) || null).includes(bib)) {
+      return showToast('Choose an unused bib for this team (team number + A-E).', true);
+    }
     const payload = {
       team_id: Number(teamId),
-      bib: document.getElementById('comp-bib').value,
+      bib,
       full_name: document.getElementById('comp-name').value,
       dob: document.getElementById('comp-dob').value,
       sex: document.getElementById('comp-sex').value,
