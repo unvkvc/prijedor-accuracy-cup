@@ -4,6 +4,7 @@ const state = {
   settings: null,
   teams: [],
   competitors: [],
+  directory: [],
   scores: [],
   users: [],
   activeTab: 'tab-scoring'
@@ -95,6 +96,9 @@ async function reloadAllData() {
 
   if (state.user.role === 'admin') {
     state.users = await api('/api/users');
+    state.directory = await api('/api/competitor-directory');
+  } else {
+    state.directory = [];
   }
 
   applyBranding();
@@ -738,6 +742,34 @@ function renderBulletin() {
   container.innerHTML = html;
 }
 // --- TEAMS & COMPETITORS MANAGEMENT (ADMIN) ---
+function renderDirectoryOptions() {
+  const search = document.getElementById('comp-directory-search').value.trim().toLowerCase();
+  const select = document.getElementById('comp-directory-select');
+  const selected = select.value;
+  const registered = new Set(state.competitors.map(c => c.directory_id));
+  const available = state.directory.filter(p => !registered.has(p.id));
+  const matching = available.filter(p => `${p.full_name} ${p.nationality} ${p.dob}`.toLowerCase().includes(search) || String(p.id) === selected);
+  select.innerHTML = '<option value="">New competitor — enter details below</option>' + matching.map(p =>
+    `<option value="${p.id}">${escapeHtml(p.full_name)} — ${escapeHtml(p.nationality)} — ${escapeHtml(p.dob)}</option>`).join('');
+  select.value = available.some(p => String(p.id) === selected) ? selected : '';
+  if (selected && !select.value && !document.getElementById('comp-edit-id').value) setSavedPersonFields(null);
+  document.getElementById('comp-directory-count').textContent = available.length;
+  document.getElementById('saved-directory-count').textContent = state.directory.length;
+}
+
+function setSavedPersonFields(person) {
+  document.getElementById('comp-name').value = person?.full_name || '';
+  document.getElementById('comp-dob').value = person?.dob || '';
+  document.getElementById('comp-sex').value = person?.sex || 'M';
+  document.getElementById('comp-nat').value = person?.nationality || '';
+  // Existing people are registered with their saved identity. Their details
+  // can be corrected by editing the registration afterwards.
+  for (const id of ['comp-name', 'comp-dob', 'comp-nat']) {
+    document.getElementById(id).readOnly = Boolean(person);
+  }
+  document.getElementById('comp-sex').disabled = Boolean(person);
+}
+
 function renderTeamsAndCompetitorsTab() {
   const unassigned = state.competitors.filter((c) => !state.teams.some((t) => t.id === c.team_id));
   const warning = document.getElementById('unassigned-team-warning');
@@ -775,6 +807,7 @@ function renderTeamsAndCompetitorsTab() {
       .join('');
   teamSelect.value = state.teams.some((t) => String(t.id) === prevTeam) ? prevTeam : '';
 
+  renderDirectoryOptions();
   renderCompetitorsTable();
 }
 
@@ -847,6 +880,9 @@ window.deleteTeam = async function (id) {
 window.editCompetitor = function (id) {
   const c = state.competitors.find((x) => x.id === id);
   if (!c) return;
+  document.getElementById('comp-directory-group').classList.add('hidden');
+  document.getElementById('comp-directory-select').value = '';
+  setSavedPersonFields(null);
   document.getElementById('comp-edit-id').value = c.id;
   document.getElementById('comp-team').value = state.teams.some((t) => t.id === c.team_id) ? String(c.team_id) : '';
   document.getElementById('comp-bib').value = c.bib;
@@ -862,12 +898,17 @@ window.editCompetitor = function (id) {
 function resetCompForm() {
   document.getElementById('comp-form').reset();
   document.getElementById('comp-edit-id').value = '';
+  document.getElementById('comp-directory-group').classList.remove('hidden');
+  document.getElementById('comp-directory-search').value = '';
+  document.getElementById('comp-directory-select').value = '';
+  setSavedPersonFields(null);
+  renderDirectoryOptions();
   document.getElementById('comp-submit-btn').textContent = 'Add Competitor';
   document.getElementById('comp-cancel-btn').classList.add('hidden');
 }
 
 window.deleteCompetitor = async function (id) {
-  if (!confirm('Delete this competitor and all their recorded scores?')) return;
+  if (!confirm('Remove this registration and its scores from the current competition? The person will remain in the saved directory.')) return;
   try {
     await api(`/api/competitors/${id}`, { method: 'DELETE' });
     await reloadAllData();
@@ -1122,7 +1163,7 @@ function bindStaticEvents() {
       bibInput.value = available[0] || '';
     }
     if (!available.length) return showToast('This team already has 5 competitors.', true);
-    if (!editId && team.nationality) {
+    if (!editId && !document.getElementById('comp-directory-select').value && team.nationality) {
       document.getElementById('comp-nat').value = team.nationality;
     }
   });
@@ -1152,6 +1193,12 @@ function bindStaticEvents() {
   });
   document.getElementById('team-cancel-btn').addEventListener('click', resetTeamForm);
 
+  document.getElementById('comp-directory-search').addEventListener('input', renderDirectoryOptions);
+  document.getElementById('comp-directory-select').addEventListener('change', (e) => {
+    const person = state.directory.find(p => String(p.id) === e.target.value);
+    setSavedPersonFields(person || null);
+  });
+
   // Competitor Form Submit
   document.getElementById('comp-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1179,6 +1226,8 @@ function bindStaticEvents() {
         await api(`/api/competitors/${editId}`, { method: 'PUT', body: JSON.stringify(payload) });
         showToast('Competitor updated');
       } else {
+        const selected = document.getElementById('comp-directory-select').value;
+        if (selected) payload.directory_id = Number(selected);
         await api('/api/competitors', { method: 'POST', body: JSON.stringify(payload) });
         showToast('Competitor registered');
       }
@@ -1307,16 +1356,20 @@ function bindStaticEvents() {
   document.getElementById('import-json-btn').addEventListener('click', async () => {
     const file = document.getElementById('import-json-file').files[0];
     if (!file) return showToast('Select a .json archive file first', true);
-    if (!confirm('This will overwrite all current teams, competitors, scores, and meet settings. Continue?')) {
+    if (!confirm('This will overwrite all current teams, registrations, scores, and meet settings. The saved directory is preserved. Export the current competition first. Continue?')) {
       return;
     }
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await api('/api/archive/import', { method: 'POST', body: JSON.stringify(parsed) });
+      const restored = await api('/api/archive/import', { method: 'POST', body: JSON.stringify(parsed) });
       document.getElementById('import-json-file').value = '';
+      resetCompForm();
+      resetTeamForm();
       await reloadAllData();
-      showToast('Archive restored successfully');
+      showToast(restored.unassignedCount
+        ? `Archive restored. ${restored.unassignedCount} competitor(s) need a team; see Teams & Competitors.`
+        : 'Archive restored successfully');
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1324,12 +1377,14 @@ function bindStaticEvents() {
 
   // Factory Reset (Admin Only)
   document.getElementById('factory-reset-btn').addEventListener('click', async () => {
-    const check = prompt('Type RESET to permanently clear all meet data and start fresh:');
+    const check = prompt('Export a JSON backup first. Type RESET to clear the current competition. Saved competitors and user accounts will be preserved:');
     if (check !== 'RESET') return;
     try {
       await api('/api/factory-reset', { method: 'POST' });
+      resetCompForm();
+      resetTeamForm();
       await reloadAllData();
-      showToast('System reset for a new competition');
+      showToast('New competition ready. Saved competitor directory preserved.');
     } catch (err) {
       showToast(err.message, true);
     }

@@ -284,6 +284,7 @@ label {
 }
 
 input[type="text"],
+input[type="search"],
 input[type="password"],
 input[type="number"],
 select {
@@ -301,6 +302,20 @@ select:focus {
   outline: none;
   border-color: var(--blue-500);
   box-shadow: 0 0 0 3px rgba(43, 116, 226, 0.15);
+}
+
+#comp-directory-group {
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+}
+
+#comp-directory-group input {
+  margin-bottom: 10px;
+}
+
+#comp-directory-group .muted {
+  margin-top: 8px;
 }
 
 .checkbox-row,

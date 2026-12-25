@@ -256,6 +256,15 @@
             <h3>Register / Edit Competitor</h3>
             <form id="comp-form" class="stacked-form">
               <input type="hidden" id="comp-edit-id" />
+              <div id="comp-directory-group" class="form-group">
+                <label for="comp-directory-search">Search saved competitors (<span id="comp-directory-count">0</span>)</label>
+                <input type="search" id="comp-directory-search" placeholder="Search name, country or date of birth" autocomplete="off" />
+                <label for="comp-directory-select">Choose a saved person or register a new one</label>
+                <select id="comp-directory-select">
+                  <option value="">New competitor — enter details below</option>
+                </select>
+                <p class="muted">New competitors are automatically saved for future competitions. People already registered in this meet are not listed.</p>
+              </div>
               <div class="form-row">
                 <div class="form-group">
                   <label for="comp-team">Team *</label>
@@ -550,7 +559,7 @@
 
           <div class="card admin-only">
             <h3>Import / Restore Archive (.JSON)</h3>
-            <p class="muted">Admin only. Replaces current meet data with a previously exported JSON archive.</p>
+            <p class="muted">Admin only. Replaces current meet data with a previously exported JSON archive. The saved competitor directory is preserved and any new people from the archive are added to it.</p>
             <div class="form-group" style="margin-top:12px;">
               <input type="file" id="import-json-file" accept=".json,application/json" />
             </div>
@@ -559,9 +568,9 @@
         </div>
 
         <div class="card danger-card admin-only" style="margin-top:20px;">
-          <h3>Factory Reset — Start New Competition</h3>
-          <p class="muted">Admin only. Permanently clears all teams, competitors, scores, and custom event logo to prepare for a new meet. User login accounts are preserved. <strong>Always export a JSON backup first!</strong></p>
-          <button id="factory-reset-btn" class="btn btn-danger" style="margin-top:12px;">Factory Reset for New Meet</button>
+          <h3>Start New Competition</h3>
+          <p class="muted">Admin only. Clears the current teams, registrations, scores, and custom event logo. User accounts and the permanent directory of <strong><span id="saved-directory-count">0</span> saved competitors</strong> are preserved. <strong>Always export a JSON backup first!</strong></p>
+          <button id="factory-reset-btn" class="btn btn-danger" style="margin-top:12px;">Start New Competition</button>
         </div>
       </section>
     </main>

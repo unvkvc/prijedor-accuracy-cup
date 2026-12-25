@@ -56,6 +56,124 @@ function allSql(sql, params = []) {
   });
 }
 
+// All database routes share one SQLite connection. Queue complete handlers so
+// other requests cannot accidentally run inside a multi-statement transaction.
+let databaseQueue = Promise.resolve();
+function databaseRoute(method, url, ...handlers) {
+  const handler = handlers.pop();
+  app[method](url, ...handlers, (req, res, next) => {
+    const result = databaseQueue.then(() => handler(req, res, next));
+    databaseQueue = result.catch(() => {});
+    return result;
+  });
+}
+
+async function inTransaction(work) {
+  await runSql('BEGIN IMMEDIATE');
+  try {
+    const result = await work();
+    await runSql('COMMIT');
+    return result;
+  } catch (err) {
+    await runSql('ROLLBACK');
+    throw err;
+  }
+}
+
+function normalizePerson(data) {
+  const full_name = String(data.full_name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ');
+  const dob = String(data.dob ?? '').trim();
+  const sex = String(data.sex ?? '').trim().toUpperCase();
+  const nationality = String(data.nationality ?? '').trim().toUpperCase();
+  const identity_key = JSON.stringify([full_name.toLowerCase(), dob, sex, nationality]);
+  return { full_name, dob, sex, nationality, identity_key };
+}
+
+function validPerson(person) {
+  if (!person.full_name || !['M', 'F'].includes(person.sex) || !/^[A-Z]{3}$/.test(person.nationality)) return false;
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(person.dob);
+  if (!match) return false;
+  const [, day, month, year] = match.map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+async function findOrCreateDirectoryPerson(data) {
+  const p = normalizePerson(data);
+  await runSql(`INSERT INTO competitor_directory (full_name, dob, sex, nationality, identity_key)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(identity_key) DO NOTHING`,
+    [p.full_name, p.dob, p.sex, p.nationality, p.identity_key]);
+  return getSql('SELECT id, full_name, dob, sex, nationality, identity_key FROM competitor_directory WHERE identity_key = ?', [p.identity_key]);
+}
+
+async function migrateDirectory() {
+  await inTransaction(async () => {
+    const columns = await allSql('PRAGMA table_info(competitors)');
+    if (!columns.some(c => c.name === 'directory_id')) {
+      await runSql('ALTER TABLE competitors ADD COLUMN directory_id INTEGER REFERENCES competitor_directory(id)');
+    }
+    // Preserve every old registration and score, including unassigned people.
+    const unlinked = await allSql('SELECT * FROM competitors WHERE directory_id IS NULL ORDER BY id');
+    for (const c of unlinked) {
+      const p = await findOrCreateDirectoryPerson(c);
+      await runSql('UPDATE competitors SET directory_id = ? WHERE id = ?', [p.id, c.id]);
+    }
+  });
+}
+
+// The original databases allowed NULL team IDs; some newer installations
+// have a NOT NULL column. Historical imports must work with both schemas.
+async function migrateNullableTeamMembership() {
+  const columns = await allSql('PRAGMA table_info(competitors)');
+  if (!columns.find(c => c.name === 'team_id')?.notnull) return;
+
+  const foreignKeys = await getSql('PRAGMA foreign_keys');
+  // SQLite's table rebuild procedure requires FK enforcement to be disabled
+  // outside the transaction. No requests are accepted during initialization.
+  await runSql('PRAGMA foreign_keys = OFF');
+  try {
+    await inTransaction(async () => {
+      const schema = await getSql("SELECT sql FROM sqlite_master WHERE type='table' AND name='competitors'");
+      const replacement = schema.sql.replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`\[]?competitors["`\]]?/i, 'CREATE TABLE competitors_nullable_upgrade')
+        .replace(/(\bteam_id\s+INTEGER)\s+NOT\s+NULL\b/i, '$1 NULL');
+      if (!replacement.startsWith('CREATE TABLE competitors_nullable_upgrade') || /\bteam_id\s+INTEGER\s+NOT\s+NULL\b/i.test(replacement)) {
+        throw new Error('Unsupported competitors schema; cannot safely migrate team membership');
+      }
+      const objects = await allSql(`SELECT type, name, sql FROM sqlite_master
+        WHERE sql IS NOT NULL AND ((type='index' AND tbl_name='competitors')
+        OR (type='trigger' AND tbl_name IN ('competitors','teams'))) ORDER BY type, name`);
+      const sequence = await getSql("SELECT seq FROM sqlite_sequence WHERE name='competitors'");
+      const quote = name => '"' + name.replace(/"/g, '""') + '"';
+      const names = columns.map(c => quote(c.name)).join(', ');
+      for (const object of objects.filter(o => o.type === 'trigger')) {
+        await runSql('DROP TRIGGER ' + quote(object.name));
+      }
+      await runSql(replacement);
+      await runSql(`INSERT INTO competitors_nullable_upgrade (${names}) SELECT ${names} FROM competitors`);
+      await runSql('DROP TABLE competitors');
+      await runSql('ALTER TABLE competitors_nullable_upgrade RENAME TO competitors');
+      for (const object of objects) await runSql(object.sql);
+      if (sequence) {
+        const updated = await runSql("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='competitors'", [sequence.seq]);
+        if (!updated.changes) await runSql("INSERT INTO sqlite_sequence (name,seq) VALUES ('competitors',?)", [sequence.seq]);
+      }
+    });
+  } finally {
+    await runSql(`PRAGMA foreign_keys = ${foreignKeys.foreign_keys ? 'ON' : 'OFF'}`);
+  }
+}
+
+function registrationError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+async function ensureNotAlreadyRegistered(directoryId, exceptId = 0) {
+  const existing = await getSql('SELECT id FROM competitors WHERE directory_id = ? AND id <> ?', [directoryId, exceptId]);
+  if (existing) throw registrationError('This person is already registered for the current competition', 409);
+}
+
 function isValidTeamId(value) {
   return (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value)))
     && Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -226,6 +344,17 @@ async function initDb() {
   `);
 
   await runSql(`
+    CREATE TABLE IF NOT EXISTS competitor_directory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      dob TEXT NOT NULL,
+      sex TEXT NOT NULL CHECK(sex IN ('M', 'F')),
+      nationality TEXT NOT NULL,
+      identity_key TEXT UNIQUE NOT NULL
+    )
+  `);
+
+  await runSql(`
     CREATE TABLE IF NOT EXISTS competitors (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       bib TEXT UNIQUE NOT NULL,
@@ -233,25 +362,19 @@ async function initDb() {
       dob TEXT NOT NULL,
       sex TEXT NOT NULL CHECK(sex IN ('M', 'F')),
       nationality TEXT NOT NULL,
-      team_id INTEGER NOT NULL,
+      team_id INTEGER NULL,
       age_cat_override TEXT DEFAULT '',
       -- Legacy column retained for compatibility; not used for ranking.
       tiebreak_score INTEGER NULL,
+      directory_id INTEGER REFERENCES competitor_directory(id),
       FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE RESTRICT
     )
   `);
 
-  // These triggers enforce mandatory membership on existing databases too,
-  // without rebuilding the competitors table or changing recorded scores.
-  // Legacy competitors without teams can be assigned through the edit form.
-  await runSql(`
-    CREATE TRIGGER IF NOT EXISTS competitors_team_required_insert
-    BEFORE INSERT ON competitors
-    WHEN NEW.team_id IS NULL OR NOT EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
-    BEGIN
-      SELECT RAISE(ABORT, 'A valid team is required');
-    END
-  `);
+  await migrateNullableTeamMembership();
+  // New registrations still require a team. Only an archive transaction may
+  // temporarily suspend the insert guard to restore historical solo entries.
+  await installTeamInsertGuard();
   await runSql(`
     CREATE TRIGGER IF NOT EXISTS competitors_team_required_update
     BEFORE UPDATE OF team_id ON competitors
@@ -315,6 +438,7 @@ async function initDb() {
 
   // Run before installing the numbering guards and before accepting requests.
   await migrateNumbering();
+  await migrateDirectory();
 
   await runSql(`
     CREATE TRIGGER IF NOT EXISTS teams_number_insert
@@ -386,6 +510,17 @@ async function initDb() {
   }
 }
 
+async function installTeamInsertGuard() {
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_team_required_insert
+    BEFORE INSERT ON competitors
+    WHEN NEW.team_id IS NULL OR NOT EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'A valid team is required');
+    END
+  `);
+}
+
 // --- Auth Middleware ---
 function requireAuth(req, res, next) {
   if (!req.session || !req.session.user) {
@@ -406,7 +541,7 @@ app.get('/api/me', (req, res) => {
   res.json({ user: req.session.user || null });
 });
 
-app.post('/api/login', async (req, res) => {
+databaseRoute('post', '/api/login', async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -434,7 +569,7 @@ app.post('/api/logout', (req, res) => {
   });
 });
 
-app.get('/api/users', requireAdmin, async (req, res) => {
+databaseRoute('get', '/api/users', requireAdmin, async (req, res) => {
   try {
     const users = await allSql(
       `SELECT id, username, full_name, role, active FROM users ORDER BY id ASC`
@@ -445,7 +580,7 @@ app.get('/api/users', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/users', requireAdmin, async (req, res) => {
+databaseRoute('post', '/api/users', requireAdmin, async (req, res) => {
   try {
     const { username, full_name, password, role } = req.body;
     if (!username || !full_name || !password || !['admin', 'user'].includes(role)) {
@@ -461,7 +596,7 @@ app.post('/api/users', requireAdmin, async (req, res) => {
   }
 });
 
-app.put('/api/users/:id', requireAdmin, async (req, res) => {
+databaseRoute('put', '/api/users/:id', requireAdmin, async (req, res) => {
   try {
     const { full_name, password, role, active } = req.body;
     const id = Number(req.params.id);
@@ -482,7 +617,7 @@ app.put('/api/users/:id', requireAdmin, async (req, res) => {
   }
 });
 // --- Settings & Logo Routes ---
-app.get('/api/settings', requireAuth, async (req, res) => {
+databaseRoute('get', '/api/settings', requireAuth, async (req, res) => {
   try {
     const row = await getSql(`SELECT data FROM settings WHERE id = 1`);
     const parsed = row ? { ...DEFAULT_SETTINGS, ...JSON.parse(row.data) } : DEFAULT_SETTINGS;
@@ -492,7 +627,7 @@ app.get('/api/settings', requireAuth, async (req, res) => {
   }
 });
 
-app.put('/api/settings', requireAdmin, async (req, res) => {
+databaseRoute('put', '/api/settings', requireAdmin, async (req, res) => {
   try {
     const row = await getSql(`SELECT data FROM settings WHERE id = 1`);
     const current = row ? JSON.parse(row.data) : DEFAULT_SETTINGS;
@@ -505,7 +640,7 @@ app.put('/api/settings', requireAdmin, async (req, res) => {
 });
 
 // --- Teams Routes ---
-app.get('/api/teams', requireAuth, async (req, res) => {
+databaseRoute('get', '/api/teams', requireAuth, async (req, res) => {
   try {
     const teams = await allSql(`
       SELECT t.*
@@ -518,7 +653,7 @@ app.get('/api/teams', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/teams', requireAdmin, async (req, res) => {
+databaseRoute('post', '/api/teams', requireAdmin, async (req, res) => {
   try {
     const { code, name, nationality } = req.body;
     const number = String(code ?? '').trim();
@@ -535,7 +670,7 @@ app.post('/api/teams', requireAdmin, async (req, res) => {
   }
 });
 
-app.put('/api/teams/:id', requireAdmin, async (req, res) => {
+databaseRoute('put', '/api/teams/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { code, name, nationality } = req.body;
@@ -556,7 +691,7 @@ app.put('/api/teams/:id', requireAdmin, async (req, res) => {
   }
 });
 
-app.delete('/api/teams/:id', requireAdmin, async (req, res) => {
+databaseRoute('delete', '/api/teams/:id', requireAdmin, async (req, res) => {
   try {
     await runSql(`DELETE FROM teams WHERE id = ?`, [Number(req.params.id)]);
     res.json({ ok: true });
@@ -569,10 +704,20 @@ app.delete('/api/teams/:id', requireAdmin, async (req, res) => {
 });
 
 // --- Competitors Routes ---
-app.get('/api/competitors', requireAuth, async (req, res) => {
+databaseRoute('get', '/api/competitor-directory', requireAdmin, async (req, res) => {
+  try {
+    const people = await allSql(`SELECT id, full_name, dob, sex, nationality
+                                 FROM competitor_directory ORDER BY full_name COLLATE NOCASE, dob, id`);
+    res.json(people);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+databaseRoute('get', '/api/competitors', requireAuth, async (req, res) => {
   try {
     const rows = await allSql(`
-      SELECT c.id, c.bib, c.full_name, c.dob, c.sex, c.nationality, c.team_id, c.age_cat_override,
+      SELECT c.id, c.bib, c.full_name, c.dob, c.sex, c.nationality, c.team_id, c.age_cat_override, c.directory_id,
              t.code AS team_code, t.name AS team_name
       FROM competitors c
       LEFT JOIN teams t ON c.team_id = t.id
@@ -584,33 +729,36 @@ app.get('/api/competitors', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/competitors', requireAdmin, async (req, res) => {
+databaseRoute('post', '/api/competitors', requireAdmin, async (req, res) => {
   try {
-    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override } = req.body;
-    if (!bib || !full_name || !dob || !['M', 'F'].includes(sex) || !nationality) {
-      return res.status(400).json({ error: 'Bib, name, DOB, sex, and nationality are required' });
-    }
+    const { bib, team_id, age_cat_override, directory_id } = req.body;
     if (!isValidTeamId(team_id)) {
       return res.status(400).json({ error: 'Select a team for this competitor' });
     }
     if (typeof bib !== 'string' || !BIB_PATTERN.test(bib.trim().toUpperCase())) {
       return res.status(400).json({ error: 'Bib must be a team number followed by A-E (e.g. 1A)' });
     }
-    const result = await runSql(
-      `INSERT INTO competitors (bib, full_name, dob, sex, nationality, team_id, age_cat_override)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        bib.trim().toUpperCase(),
-        full_name.trim(),
-        dob.trim(),
-        sex,
-        nationality.trim().toUpperCase(),
-        Number(team_id),
-        age_cat_override || ''
-      ]
-    );
+    const result = await inTransaction(async () => {
+      let person;
+      if (directory_id !== undefined && directory_id !== null && directory_id !== '') {
+        if (!isValidTeamId(directory_id)) throw registrationError('Select a valid saved competitor');
+        person = await getSql('SELECT * FROM competitor_directory WHERE id = ?', [Number(directory_id)]);
+        if (!person) throw registrationError('Saved competitor not found', 404);
+      } else {
+        const details = normalizePerson(req.body);
+        if (!validPerson(details)) throw registrationError('Enter a name, valid date of birth (dd/mm/yyyy), sex and three-letter country code');
+        person = await findOrCreateDirectoryPerson(details);
+      }
+      await ensureNotAlreadyRegistered(person.id);
+      return runSql(
+        `INSERT INTO competitors (bib, full_name, dob, sex, nationality, team_id, age_cat_override, directory_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [bib.trim().toUpperCase(), person.full_name, person.dob, person.sex, person.nationality,
+          Number(team_id), age_cat_override || '', person.id]);
+    });
     res.json({ id: result.lastID });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     if (err.message.includes('A valid team is required')) {
       return res.status(400).json({ error: 'Select an existing team for this competitor' });
     }
@@ -624,33 +772,38 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
   }
 });
 
-app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
+databaseRoute('put', '/api/competitors/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override } = req.body;
+    const { bib, team_id, age_cat_override } = req.body;
     if (!isValidTeamId(team_id)) {
       return res.status(400).json({ error: 'Select a team for this competitor' });
     }
     if (typeof bib !== 'string' || !BIB_PATTERN.test(bib.trim().toUpperCase())) {
       return res.status(400).json({ error: 'Bib must be a team number followed by A-E (e.g. 1A)' });
     }
-    await runSql(
-      `UPDATE competitors
-       SET bib = ?, full_name = ?, dob = ?, sex = ?, nationality = ?, team_id = ?, age_cat_override = ?
-       WHERE id = ?`,
-      [
-        bib.trim().toUpperCase(),
-        full_name.trim(),
-        dob.trim(),
-        sex,
-        nationality.trim().toUpperCase(),
-        Number(team_id),
-        age_cat_override || '',
-        id
-      ]
-    );
+    await inTransaction(async () => {
+      const current = await getSql('SELECT * FROM competitors WHERE id = ?', [id]);
+      if (!current) throw registrationError('Competitor not found', 404);
+      const details = normalizePerson(req.body);
+      if (!validPerson(details)) throw registrationError('Enter a name, valid date of birth (dd/mm/yyyy), sex and three-letter country code');
+      const directoryId = current.directory_id || (await findOrCreateDirectoryPerson(current)).id;
+      if (normalizePerson(current).identity_key !== details.identity_key ||
+          current.full_name !== details.full_name) {
+        await ensureNotAlreadyRegistered(directoryId, id);
+        const duplicate = await getSql('SELECT id FROM competitor_directory WHERE identity_key = ? AND id <> ?', [details.identity_key, directoryId]);
+        if (duplicate) throw registrationError('These personal details already belong to another saved competitor', 409);
+        await runSql(`UPDATE competitor_directory SET full_name = ?, dob = ?, sex = ?, nationality = ?, identity_key = ? WHERE id = ?`,
+          [details.full_name, details.dob, details.sex, details.nationality, details.identity_key, directoryId]);
+      }
+      await runSql(`UPDATE competitors SET bib = ?, full_name = ?, dob = ?, sex = ?, nationality = ?, team_id = ?, age_cat_override = ?, directory_id = ?
+                    WHERE id = ?`,
+        [bib.trim().toUpperCase(), details.full_name, details.dob, details.sex, details.nationality,
+          Number(team_id), age_cat_override || '', directoryId, id]);
+    });
     res.json({ ok: true });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     if (err.message.includes('A valid team is required')) {
       return res.status(400).json({ error: 'Select an existing team for this competitor' });
     }
@@ -664,9 +817,12 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
   }
 });
 
-app.delete('/api/competitors/:id', requireAdmin, async (req, res) => {
+databaseRoute('delete', '/api/competitors/:id', requireAdmin, async (req, res) => {
   try {
-    await runSql(`DELETE FROM competitors WHERE id = ?`, [Number(req.params.id)]);
+    await inTransaction(async () => {
+      await runSql('DELETE FROM scores WHERE competitor_id = ?', [Number(req.params.id)]);
+      await runSql('DELETE FROM competitors WHERE id = ?', [Number(req.params.id)]);
+    });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -674,7 +830,7 @@ app.delete('/api/competitors/:id', requireAdmin, async (req, res) => {
 });
 
 // --- Scores Routes ---
-app.get('/api/scores', requireAuth, async (req, res) => {
+databaseRoute('get', '/api/scores', requireAuth, async (req, res) => {
   try {
     const scores = await allSql(`SELECT * FROM scores`);
     res.json(scores);
@@ -683,7 +839,7 @@ app.get('/api/scores', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/scores', requireAuth, async (req, res) => {
+databaseRoute('post', '/api/scores', requireAuth, async (req, res) => {
   try {
     const { competitor_id, round_key, value, status } = req.body;
     const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
@@ -738,7 +894,7 @@ app.post('/api/scores', requireAuth, async (req, res) => {
 });
 
 // --- Full JSON Export / Import & Factory Reset ---
-app.get('/api/archive/export', requireAuth, async (req, res) => {
+databaseRoute('get', '/api/archive/export', requireAuth, async (req, res) => {
   try {
     const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
     const settings = settingsRow ? JSON.parse(settingsRow.data) : DEFAULT_SETTINGS;
@@ -763,14 +919,15 @@ app.get('/api/archive/export', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/archive/import', requireAdmin, async (req, res) => {
+databaseRoute('post', '/api/archive/import', requireAdmin, async (req, res) => {
   try {
     const archive = req.body;
     if (!archive || archive.format !== 'PRIJEDOR_FAI_ACCURACY_ARCHIVE_V1') {
       return res.status(400).json({ error: 'Invalid archive JSON format' });
     }
 
-    // Validate membership before removing any existing meet data.
+    // Validate membership before removing any existing meet data. Older
+    // archives can legitimately contain individual-only registrations.
     const archiveTeamIds = new Set();
     if (archive.teams !== undefined && !Array.isArray(archive.teams)) {
       return res.status(400).json({ error: 'Invalid teams in archive' });
@@ -785,16 +942,17 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
     if (archive.competitors !== undefined && !Array.isArray(archive.competitors)) {
       return res.status(400).json({ error: 'Invalid competitors in archive' });
     }
+    const restoredCompetitors = [];
     for (const competitor of archive.competitors || []) {
       if (!competitor || typeof competitor !== 'object') {
         return res.status(400).json({ error: 'Invalid competitor in archive' });
       }
-      const teamId = Number(competitor.team_id);
-      if (!isValidTeamId(competitor.team_id) || !archiveTeamIds.has(teamId)) {
-        return res.status(400).json({
-          error: 'Every archived competitor must belong to an existing archived team. Correct team assignments before importing.'
-        });
-      }
+      const reference = competitor.team_id;
+      // Missing or obsolete team references become unassigned, never 0 or
+      // a guessed team. Preserve the participant, bib and all jump scores.
+      const teamId = isValidTeamId(reference) && archiveTeamIds.has(Number(reference)) ? Number(reference) : null;
+      restoredCompetitors.push({ ...competitor, team_id: teamId });
+      if (teamId === null) continue;
       const size = (teamSizes.get(teamId) || 0) + 1;
       if (size > 5) {
         return res.status(400).json({ error: 'An archived team has more than 5 competitors' });
@@ -806,7 +964,7 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
     // Convert and validate them before removing anything from the database.
     let numberedArchive;
     try {
-      numberedArchive = normalizeNumbering(archive.teams || [], archive.competitors || []);
+      numberedArchive = normalizeNumbering(archive.teams || [], restoredCompetitors);
       if (new Set(numberedArchive.teams.map(t => t.code)).size !== numberedArchive.teams.length) {
         throw new Error('Duplicate team numbers in archive');
       }
@@ -814,62 +972,76 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Invalid archive numbering: ' + err.message });
     }
 
-    await runSql(`DELETE FROM scores`);
-    await runSql(`DELETE FROM team_tiebreaks`);
-    await runSql(`DELETE FROM competitors`);
-    await runSql(`DELETE FROM teams`);
+    const unassignedCount = numberedArchive.competitors.filter(c => c.team_id === null).length;
+    // Roll back the whole restore (including directory additions) on failure.
+    await inTransaction(async () => {
+      await runSql(`DELETE FROM scores`);
+      await runSql(`DELETE FROM team_tiebreaks`);
+      await runSql(`DELETE FROM competitors`);
+      await runSql(`DELETE FROM teams`);
 
-    const mergedSettings = { ...DEFAULT_SETTINGS, ...(archive.settings || {}) };
-    await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(mergedSettings)]);
+      const mergedSettings = { ...DEFAULT_SETTINGS, ...(archive.settings || {}) };
+      await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(mergedSettings)]);
 
-    for (const t of numberedArchive.teams) {
-      await runSql(`INSERT INTO teams (id, code, name, nationality) VALUES (?, ?, ?, ?)`, [
-        t.id,
-        t.code,
-        t.name,
-        t.nationality || ''
-      ]);
-    }
+      for (const t of numberedArchive.teams) {
+        await runSql(`INSERT INTO teams (id, code, name, nationality) VALUES (?, ?, ?, ?)`, [
+          t.id,
+          t.code,
+          t.name,
+          t.nationality || ''
+        ]);
+      }
 
-    // Old archives may contain TB values. They are deliberately ignored.
-    for (const c of numberedArchive.competitors) {
-      await runSql(
-        `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          c.id,
-          c.bib,
-          c.full_name,
-          c.dob,
-          c.sex,
-          c.nationality,
-          Number(c.team_id),
-          c.age_cat_override || ''
-        ]
-      );
-    }
+      // The guard is removed only inside this serialized transaction and is
+      // reinstalled before COMMIT. SQLite rolls back DDL on any failure.
+      if (unassignedCount) await runSql('DROP TRIGGER IF EXISTS competitors_team_required_insert');
+      // Old archives may contain TB values. They are deliberately ignored.
+      for (const c of numberedArchive.competitors) {
+        // Merge personal details, never trust a directory ID from another DB.
+        // Archive rows retain their historical personal details and score IDs.
+        const person = await findOrCreateDirectoryPerson(c);
+        await runSql(
+          `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override, directory_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            c.id,
+            c.bib,
+            c.full_name,
+            c.dob,
+            c.sex,
+            c.nationality,
+            c.team_id,
+            c.age_cat_override || '',
+            person.id
+          ]
+        );
+      }
 
-    for (const s of archive.scores || []) {
-      await runSql(
-        `INSERT INTO scores (competitor_id, round_key, value, status, updated_by, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [s.competitor_id, s.round_key, s.value, s.status, s.updated_by || '', s.updated_at || '']
-      );
-    }
+      if (unassignedCount) await installTeamInsertGuard();
+      for (const s of archive.scores || []) {
+        await runSql(
+          `INSERT INTO scores (competitor_id, round_key, value, status, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [s.competitor_id, s.round_key, s.value, s.status, s.updated_by || '', s.updated_at || '']
+        );
+      }
+    });
 
-    res.json({ ok: true });
+    res.json({ ok: true, unassignedCount });
   } catch (err) {
     res.status(500).json({ error: 'Failed to import archive: ' + err.message });
   }
 });
 
-app.post('/api/factory-reset', requireAdmin, async (req, res) => {
+databaseRoute('post', '/api/factory-reset', requireAdmin, async (req, res) => {
   try {
-    await runSql(`DELETE FROM scores`);
-    await runSql(`DELETE FROM team_tiebreaks`);
-    await runSql(`DELETE FROM competitors`);
-    await runSql(`DELETE FROM teams`);
-    await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(DEFAULT_SETTINGS)]);
+    await inTransaction(async () => {
+      await runSql(`DELETE FROM scores`);
+      await runSql(`DELETE FROM team_tiebreaks`);
+      await runSql(`DELETE FROM competitors`);
+      await runSql(`DELETE FROM teams`);
+      await runSql(`UPDATE settings SET data = ? WHERE id = 1`, [JSON.stringify(DEFAULT_SETTINGS)]);
+    });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
