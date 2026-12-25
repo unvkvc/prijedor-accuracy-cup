@@ -189,7 +189,18 @@ function formatScoreCell(sc) {
   return String(sc.value).padStart(2, '0');
 }
 
-// --- FAI INDIVIDUAL STANDINGS & TIE-BREAKER ENGINE ---
+// Compare the number of counted scores from lowest to highest.
+// The order in which scores were achieved does not break a tie.
+function compareScoreCounts(a, b) {
+  for (let val = 0; val <= 16; val++) {
+    const cntA = a.filter(v => v === val).length;
+    const cntB = b.filter(v => v === val).length;
+    if (cntA !== cntB) return cntB - cntA;
+  }
+  return 0;
+}
+
+// --- INDIVIDUAL STANDINGS ---
 function computeIndividualStandings(roundKeysSubset) {
   const scoreMap = getScoreMap();
 
@@ -230,43 +241,22 @@ function computeIndividualStandings(roundKeysSubset) {
     };
   });
 
-  // Sort according to FAI rules:
+  // Sort according to the competition's ranking rules:
   // 1. More completed jumps ranked ahead of fewer completed jumps
   // 2. Lowest total score
-  // 3. Manual Tie-Break Jump (if both have one)
-  // 4. Greater count of 0s, then 1s, 2s ... up to 16s
-  // 5. Reverse round countback (last round -> first round)
+  // 3. Greater count of 0s, then 1s, 2s ... up to 16s
+  // Identical score counts share a place. Bib order is for display only.
   rows.sort((a, b) => {
     if (b.validCount !== a.validCount) return b.validCount - a.validCount;
     if (a.total !== b.total) return a.total - b.total;
 
-    const tbA = a.comp.tiebreak_score;
-    const tbB = b.comp.tiebreak_score;
-    if (tbA !== null && tbA !== undefined && tbB !== null && tbB !== undefined && tbA !== tbB) {
-      return Number(tbA) - Number(tbB);
-    }
-
-    // Count of low scores (0..16)
-    for (let val = 0; val <= 16; val++) {
-      const cntA = a.numericHistory.filter((v) => v === val).length;
-      const cntB = b.numericHistory.filter((v) => v === val).length;
-      if (cntB !== cntA) return cntB - cntA;
-    }
-
-    // Reverse round countback
-    for (let i = roundKeysSubset.length - 1; i >= 0; i--) {
-      const vA = a.numericHistory[i] ?? 99;
-      const vB = b.numericHistory[i] ?? 99;
-      if (vA !== vB) return vA - vB;
-    }
-
-    return compareNumbers(a.comp.bib, b.comp.bib);
+    return compareScoreCounts(a.numericHistory, b.numericHistory) || compareNumbers(a.comp.bib, b.comp.bib);
   });
 
   // Assign ranks (shared rank if completely tied)
   let currentRank = 1;
   for (let i = 0; i < rows.length; i++) {
-    if (i > 0 && !isIndividualTied(rows[i - 1], rows[i], roundKeysSubset)) {
+    if (i > 0 && !isIndividualTied(rows[i - 1], rows[i])) {
       currentRank = i + 1;
     }
     rows[i].rank = rows[i].validCount === 0 ? '-' : currentRank;
@@ -275,21 +265,12 @@ function computeIndividualStandings(roundKeysSubset) {
   return rows;
 }
 
-function isIndividualTied(a, b, roundKeysSubset) {
+function isIndividualTied(a, b) {
   if (a.validCount !== b.validCount || a.total !== b.total) return false;
-  if ((a.comp.tiebreak_score ?? null) !== (b.comp.tiebreak_score ?? null)) return false;
-  for (let val = 0; val <= 16; val++) {
-    const cntA = a.numericHistory.filter((v) => v === val).length;
-    const cntB = b.numericHistory.filter((v) => v === val).length;
-    if (cntA !== cntB) return false;
-  }
-  for (let i = roundKeysSubset.length - 1; i >= 0; i--) {
-    if ((a.numericHistory[i] ?? 99) !== (b.numericHistory[i] ?? 99)) return false;
-  }
-  return true;
+  return compareScoreCounts(a.numericHistory, b.numericHistory) === 0;
 }
 
-// --- FAI TEAM STANDINGS & TIE-BREAKER ENGINE ---
+// --- TEAM STANDINGS ---
 function computeTeamStandings(qualRoundKeys) {
   const scoreMap = getScoreMap();
   const mode = state.settings?.team_scoring_mode || 'best4'; // 'best4' or 'all5'
@@ -314,6 +295,7 @@ function computeTeamStandings(qualRoundKeys) {
     let grandTotal = 0;
     let completedRounds = 0;
     const roundTotals = {};
+    const countedScores = [];
     const droppedMap = {}; // `${compId}:${rk}` -> true if dropped
 
     for (const rk of qualRoundKeys) {
@@ -341,12 +323,14 @@ function computeTeamStandings(qualRoundKeys) {
 
       if (mode === 'best4') {
         const counting = sorted.slice(0, 4);
+        countedScores.push(...counting.map(entry => entry.val));
         const dropped = sorted[4];
         droppedMap[`${dropped.compId}:${rk}`] = true;
         const sum = counting.reduce((acc, x) => acc + x.val, 0);
         roundTotals[rk] = sum;
         grandTotal += sum;
       } else {
+        countedScores.push(...sorted.map(entry => entry.val));
         const sum = sorted.reduce((acc, x) => acc + x.val, 0);
         roundTotals[rk] = sum;
         grandTotal += sum;
@@ -360,6 +344,7 @@ function computeTeamStandings(qualRoundKeys) {
       invalidTeamSize,
       roundTotals,
       droppedMap,
+      countedScores,
       grandTotal,
       completedRounds
     };
@@ -369,27 +354,14 @@ function computeTeamStandings(qualRoundKeys) {
     if (b.completedRounds !== a.completedRounds) return b.completedRounds - a.completedRounds;
     if (a.grandTotal !== b.grandTotal) return a.grandTotal - b.grandTotal;
 
-    const tbA = a.team.tiebreak_score;
-    const tbB = b.team.tiebreak_score;
-    if (tbA !== null && tbA !== undefined && tbB !== null && tbB !== undefined && tbA !== tbB) {
-      return Number(tbA) - Number(tbB);
-    }
-
-    // Reverse round countback on team round totals
-    for (let i = qualRoundKeys.length - 1; i >= 0; i--) {
-      const rk = qualRoundKeys[i];
-      const vA = a.roundTotals[rk] ?? 999;
-      const vB = b.roundTotals[rk] ?? 999;
-      if (vA !== vB) return vA - vB;
-    }
-
-    return compareNumbers(a.team.code, b.team.code);
+    return compareScoreCounts(a.countedScores, b.countedScores) || compareNumbers(a.team.code, b.team.code);
   });
 
   let currentRank = 1;
   for (let i = 0; i < teamRows.length; i++) {
     if (i > 0 && (teamRows[i].completedRounds !== teamRows[i - 1].completedRounds ||
-                  teamRows[i].grandTotal !== teamRows[i - 1].grandTotal)) {
+                  teamRows[i].grandTotal !== teamRows[i - 1].grandTotal ||
+                  compareScoreCounts(teamRows[i].countedScores, teamRows[i - 1].countedScores) !== 0)) {
       currentRank = i + 1;
     }
     teamRows[i].rank = teamRows[i].completedRounds === 0 ? '-' : currentRank;
@@ -632,7 +604,6 @@ function renderBulletin() {
             <th class="left">Team / Competitor</th>
             <th style="width:52px;">Nat</th>
             ${qualOnly.map((rk) => `<th>${rk}</th>`).join('')}
-            <th style="width:52px;">TB</th>
             <th style="width:74px;">Counted Total (cm)</th>
           </tr>
         </thead>
@@ -644,7 +615,7 @@ function renderBulletin() {
         <tr class="team-header-row">
           <td>${row.rank}</td>
           <td><strong>${escapeHtml(row.team.code)}</strong></td>
-          <td class="left" colspan="${qualOnly.length + 3}"><strong>${escapeHtml(row.team.name)}</strong>${row.invalidTeamSize ? ' — Invalid team positions or more than 5 competitors' : ''}</td>
+          <td class="left" colspan="${qualOnly.length + 2}"><strong>${escapeHtml(row.team.name)}</strong>${row.invalidTeamSize ? ' — Invalid team positions or more than 5 competitors' : ''}</td>
           <td class="total-cell">${row.completedRounds > 0 ? String(row.grandTotal).padStart(2, '0') : '—'}</td>
         </tr>
       `;
@@ -674,7 +645,6 @@ function renderBulletin() {
             <td class="left">${escapeHtml(m.full_name)}${m.isVacant ? ' (automatic 16)' : ''}</td>
             <td>${escapeHtml(m.nationality)}</td>
             ${cells}
-            <td></td>
             <td>${memberHasCountedRound ? String(memberSum).padStart(2, '0') : '—'}</td>
           </tr>
         `;
@@ -690,7 +660,6 @@ function renderBulletin() {
             state.settings.team_scoring_mode === 'best4' ? 'Best 4 of 5' : 'All Members'
           }):</td>
           ${roundTotalCells}
-          <td>${row.team.tiebreak_score ?? ''}</td>
           <td class="total-cell">${row.completedRounds > 0 ? String(row.grandTotal).padStart(2, '0') : '—'}</td>
         </tr>
       `;
@@ -717,7 +686,7 @@ function renderBulletin() {
   // Re-rank within filtered sub-category
   let subRank = 1;
   for (let i = 0; i < standings.length; i++) {
-    if (i > 0 && !isIndividualTied(standings[i - 1], standings[i], includedRounds)) {
+    if (i > 0 && !isIndividualTied(standings[i - 1], standings[i])) {
       subRank = i + 1;
     }
     standings[i].displayRank = standings[i].validCount === 0 ? '-' : subRank;
@@ -735,7 +704,6 @@ function renderBulletin() {
           <th style="width:50px;">Nat</th>
           <th class="left">Team</th>
           ${includedRounds.map((rk) => `<th>${rk}</th>`).join('')}
-          <th style="width:48px;">TB</th>
           <th style="width:74px;">Total (cm)</th>
         </tr>
       </thead>
@@ -757,14 +725,13 @@ function renderBulletin() {
         <td>${escapeHtml(r.comp.nationality)}</td>
         <td class="left">${r.comp.team_name ? escapeHtml(r.comp.team_name) : 'Team required'}</td>
         ${roundCells}
-        <td>${r.comp.tiebreak_score ?? ''}</td>
         <td class="total-cell">${r.validCount > 0 ? String(r.total).padStart(2, '0') : '—'}</td>
       </tr>
     `;
   }
 
   if (standings.length === 0) {
-    html += `<tr><td colspan="${includedRounds.length + 9}">No competitors registered in this category.</td></tr>`;
+    html += `<tr><td colspan="${includedRounds.length + 8}">No competitors registered in this category.</td></tr>`;
   }
 
   html += `</tbody></table>`;
@@ -789,7 +756,6 @@ function renderTeamsAndCompetitorsTab() {
           <td>${escapeHtml(t.name)}</td>
           <td>${escapeHtml(t.nationality || '')}</td>
           <td>${count} / 5</td>
-          <td>${t.tiebreak_score ?? '—'}</td>
           <td>
             <button class="btn btn-ghost btn-sm" onclick="editTeam(${t.id})">Edit</button>
             <button class="btn btn-danger btn-sm" onclick="deleteTeam(${t.id})" ${count > 0 ? 'disabled title="Move all competitors to another team first"' : ''}>Del</button>
@@ -836,7 +802,6 @@ function renderCompetitorsTable() {
         <td>${c.sex}</td>
         <td>${escapeHtml(c.nationality)}</td>
         <td>${c.team_code ? `${escapeHtml(c.team_code)} - ${escapeHtml(c.team_name)}` : '<em>Team required</em>'}</td>
-        <td>${c.tiebreak_score ?? '—'}</td>
         <td>
           <button class="btn btn-ghost btn-sm" onclick="editCompetitor(${c.id})">Edit</button>
           <button class="btn btn-danger btn-sm" onclick="deleteCompetitor(${c.id})">Del</button>
@@ -854,8 +819,6 @@ window.editTeam = function (id) {
   document.getElementById('team-code').value = t.code;
   document.getElementById('team-name').value = t.name;
   document.getElementById('team-nat').value = t.nationality || '';
-  document.getElementById('team-tiebreak').value = t.tiebreak_score ?? '';
-  document.getElementById('team-tb-group').style.display = 'block';
   document.getElementById('team-submit-btn').textContent = 'Update Team';
   document.getElementById('team-cancel-btn').classList.remove('hidden');
 };
@@ -863,7 +826,6 @@ window.editTeam = function (id) {
 function resetTeamForm() {
   document.getElementById('team-form').reset();
   document.getElementById('team-edit-id').value = '';
-  document.getElementById('team-tb-group').style.display = 'none';
   document.getElementById('team-submit-btn').textContent = 'Add Team';
   document.getElementById('team-cancel-btn').classList.add('hidden');
 }
@@ -893,8 +855,6 @@ window.editCompetitor = function (id) {
   document.getElementById('comp-sex').value = c.sex;
   document.getElementById('comp-nat').value = c.nationality;
   document.getElementById('comp-age-override').value = c.age_cat_override || '';
-  document.getElementById('comp-tiebreak').value = c.tiebreak_score ?? '';
-  document.getElementById('comp-tb-group').style.display = 'block';
   document.getElementById('comp-submit-btn').textContent = 'Update Competitor';
   document.getElementById('comp-cancel-btn').classList.remove('hidden');
 };
@@ -902,7 +862,6 @@ window.editCompetitor = function (id) {
 function resetCompForm() {
   document.getElementById('comp-form').reset();
   document.getElementById('comp-edit-id').value = '';
-  document.getElementById('comp-tb-group').style.display = 'none';
   document.getElementById('comp-submit-btn').textContent = 'Add Competitor';
   document.getElementById('comp-cancel-btn').classList.add('hidden');
 }
@@ -1175,8 +1134,7 @@ function bindStaticEvents() {
     const payload = {
       code: document.getElementById('team-code').value,
       name: document.getElementById('team-name').value,
-      nationality: document.getElementById('team-nat').value,
-      tiebreak_score: document.getElementById('team-tiebreak').value
+      nationality: document.getElementById('team-nat').value
     };
     try {
       if (editId) {
@@ -1214,8 +1172,7 @@ function bindStaticEvents() {
       dob: document.getElementById('comp-dob').value,
       sex: document.getElementById('comp-sex').value,
       nationality: document.getElementById('comp-nat').value,
-      age_cat_override: document.getElementById('comp-age-override').value,
-      tiebreak_score: document.getElementById('comp-tiebreak').value
+      age_cat_override: document.getElementById('comp-age-override').value
     };
     try {
       if (editId) {

@@ -227,10 +227,6 @@
                 <label for="team-name">Team Name *</label>
                 <input type="text" id="team-name" placeholder="Aeroklub Prijedor 1" required />
               </div>
-              <div class="form-group" id="team-tb-group" style="display:none;">
-                <label for="team-tiebreak">Team Tie-Break Jump (cm, optional)</label>
-                <input type="number" id="team-tiebreak" min="0" max="16" placeholder="Leave blank if none" />
-              </div>
               <div class="btn-row">
                 <button type="submit" class="btn btn-primary" id="team-submit-btn">Add Team</button>
                 <button type="button" class="btn btn-ghost hidden" id="team-cancel-btn">Cancel</button>
@@ -247,7 +243,6 @@
                     <th>Team Name</th>
                     <th>Nat</th>
                     <th>Members</th>
-                    <th>TB</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -304,10 +299,6 @@
                     <option value="Master">Force Master</option>
                   </select>
                 </div>
-                <div class="form-group" id="comp-tb-group" style="display:none;">
-                  <label for="comp-tiebreak">Tie-Break Jump (cm)</label>
-                  <input type="number" id="comp-tiebreak" min="0" max="16" placeholder="Optional" />
-                </div>
               </div>
               <div class="btn-row">
                 <button type="submit" class="btn btn-primary" id="comp-submit-btn">Add Competitor</button>
@@ -333,7 +324,6 @@
                   <th>Sex</th>
                   <th>Nat</th>
                   <th>Team</th>
-                  <th>TB</th>
                   <th>Actions</th>
                 </tr>
               </thead>

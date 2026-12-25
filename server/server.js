@@ -235,6 +235,7 @@ async function initDb() {
       nationality TEXT NOT NULL,
       team_id INTEGER NOT NULL,
       age_cat_override TEXT DEFAULT '',
+      -- Legacy column retained for compatibility; not used for ranking.
       tiebreak_score INTEGER NULL,
       FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE RESTRICT
     )
@@ -303,6 +304,7 @@ async function initDb() {
     )
   `);
 
+  // Retain legacy storage so existing databases need no destructive migration.
   await runSql(`
     CREATE TABLE IF NOT EXISTS team_tiebreaks (
       team_id INTEGER PRIMARY KEY,
@@ -506,9 +508,8 @@ app.put('/api/settings', requireAdmin, async (req, res) => {
 app.get('/api/teams', requireAuth, async (req, res) => {
   try {
     const teams = await allSql(`
-      SELECT t.*, tt.tiebreak_score
+      SELECT t.*
       FROM teams t
-      LEFT JOIN team_tiebreaks tt ON tt.team_id = t.id
       ORDER BY CAST(t.code AS INTEGER), t.code ASC
     `);
     res.json(teams);
@@ -537,7 +538,7 @@ app.post('/api/teams', requireAdmin, async (req, res) => {
 app.put('/api/teams/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const { code, name, nationality, tiebreak_score } = req.body;
+    const { code, name, nationality } = req.body;
     const number = String(code ?? '').trim();
     if (!TEAM_NUMBER_PATTERN.test(number) || !name) {
       return res.status(400).json({ error: 'A positive team number and team name are required' });
@@ -546,15 +547,6 @@ app.put('/api/teams/:id', requireAdmin, async (req, res) => {
       `UPDATE teams SET code = ?, name = ?, nationality = ? WHERE id = ?`,
       [number, name.trim(), (nationality || '').trim().toUpperCase(), id]
     );
-    if (tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined) {
-      await runSql(`DELETE FROM team_tiebreaks WHERE team_id = ?`, [id]);
-    } else {
-      await runSql(
-        `INSERT INTO team_tiebreaks (team_id, tiebreak_score) VALUES (?, ?)
-         ON CONFLICT(team_id) DO UPDATE SET tiebreak_score = excluded.tiebreak_score`,
-        [id, Number(tiebreak_score)]
-      );
-    }
     res.json({ ok: true });
   } catch (err) {
     if (err.message.includes('UNIQUE constraint failed')) {
@@ -580,7 +572,8 @@ app.delete('/api/teams/:id', requireAdmin, async (req, res) => {
 app.get('/api/competitors', requireAuth, async (req, res) => {
   try {
     const rows = await allSql(`
-      SELECT c.*, t.code AS team_code, t.name AS team_name
+      SELECT c.id, c.bib, c.full_name, c.dob, c.sex, c.nationality, c.team_id, c.age_cat_override,
+             t.code AS team_code, t.name AS team_name
       FROM competitors c
       LEFT JOIN teams t ON c.team_id = t.id
       ORDER BY CAST(t.code AS INTEGER), c.bib ASC
@@ -634,21 +627,16 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
 app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score } = req.body;
+    const { bib, full_name, dob, sex, nationality, team_id, age_cat_override } = req.body;
     if (!isValidTeamId(team_id)) {
       return res.status(400).json({ error: 'Select a team for this competitor' });
     }
     if (typeof bib !== 'string' || !BIB_PATTERN.test(bib.trim().toUpperCase())) {
       return res.status(400).json({ error: 'Bib must be a team number followed by A-E (e.g. 1A)' });
     }
-    const tb =
-      tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined
-        ? null
-        : Number(tiebreak_score);
-
     await runSql(
       `UPDATE competitors
-       SET bib = ?, full_name = ?, dob = ?, sex = ?, nationality = ?, team_id = ?, age_cat_override = ?, tiebreak_score = ?
+       SET bib = ?, full_name = ?, dob = ?, sex = ?, nationality = ?, team_id = ?, age_cat_override = ?
        WHERE id = ?`,
       [
         bib.trim().toUpperCase(),
@@ -658,7 +646,6 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
         nationality.trim().toUpperCase(),
         Number(team_id),
         age_cat_override || '',
-        tb,
         id
       ]
     );
@@ -756,8 +743,8 @@ app.get('/api/archive/export', requireAuth, async (req, res) => {
     const settingsRow = await getSql(`SELECT data FROM settings WHERE id = 1`);
     const settings = settingsRow ? JSON.parse(settingsRow.data) : DEFAULT_SETTINGS;
     const teams = await allSql(`SELECT * FROM teams ORDER BY CAST(code AS INTEGER), code ASC`);
-    const team_tiebreaks = await allSql(`SELECT * FROM team_tiebreaks`);
-    const competitors = await allSql(`SELECT * FROM competitors ORDER BY CAST(bib AS INTEGER), bib ASC`);
+    const competitors = await allSql(`SELECT id, bib, full_name, dob, sex, nationality, team_id, age_cat_override
+                                      FROM competitors ORDER BY CAST(bib AS INTEGER), bib ASC`);
     const scores = await allSql(`SELECT * FROM scores`);
 
     const archive = {
@@ -766,7 +753,6 @@ app.get('/api/archive/export', requireAuth, async (req, res) => {
       exported_by: req.session.user.username,
       settings,
       teams,
-      team_tiebreaks,
       competitors,
       scores
     };
@@ -845,17 +831,11 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
       ]);
     }
 
-    for (const tb of archive.team_tiebreaks || []) {
-      await runSql(`INSERT INTO team_tiebreaks (team_id, tiebreak_score) VALUES (?, ?)`, [
-        tb.team_id,
-        tb.tiebreak_score
-      ]);
-    }
-
+    // Old archives may contain TB values. They are deliberately ignored.
     for (const c of numberedArchive.competitors) {
       await runSql(
-        `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO competitors (id, bib, full_name, dob, sex, nationality, team_id, age_cat_override)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           c.id,
           c.bib,
@@ -864,8 +844,7 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
           c.sex,
           c.nationality,
           Number(c.team_id),
-          c.age_cat_override || '',
-          c.tiebreak_score ?? null
+          c.age_cat_override || ''
         ]
       );
     }
