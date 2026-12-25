@@ -736,7 +736,7 @@ select:focus {
 
 .dropped-score {
   color: #64748b;
-  font-style: italic;
+  text-decoration: line-through;
 }
 
 .total-cell {

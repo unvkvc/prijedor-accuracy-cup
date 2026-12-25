@@ -56,6 +56,11 @@ function allSql(sql, params = []) {
   });
 }
 
+function isValidTeamId(value) {
+  return (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value)))
+    && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+}
+
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${hash}`;
@@ -134,11 +139,60 @@ async function initDb() {
       dob TEXT NOT NULL,
       sex TEXT NOT NULL CHECK(sex IN ('M', 'F')),
       nationality TEXT NOT NULL,
-      team_id INTEGER NULL,
+      team_id INTEGER NOT NULL,
       age_cat_override TEXT DEFAULT '',
       tiebreak_score INTEGER NULL,
-      FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE SET NULL
+      FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE RESTRICT
     )
+  `);
+
+  // These triggers enforce mandatory membership on existing databases too,
+  // without rebuilding the competitors table or changing recorded scores.
+  // Legacy competitors without teams can be assigned through the edit form.
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_team_required_insert
+    BEFORE INSERT ON competitors
+    WHEN NEW.team_id IS NULL OR NOT EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'A valid team is required');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_team_required_update
+    BEFORE UPDATE OF team_id ON competitors
+    WHEN NEW.team_id IS NULL OR NOT EXISTS (SELECT 1 FROM teams WHERE id = NEW.team_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'A valid team is required');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS teams_membership_delete_guard
+    BEFORE DELETE ON teams
+    WHEN EXISTS (SELECT 1 FROM competitors WHERE team_id = OLD.id)
+    BEGIN
+      SELECT RAISE(ABORT, 'Cannot delete a team with competitors');
+    END
+  `);
+
+  // Empty team positions are calculated by the scoring engine, not
+  // inserted as fake competitors. A real team can contain at most five.
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_team_capacity_insert
+    BEFORE INSERT ON competitors
+    WHEN NEW.team_id IS NOT NULL
+      AND (SELECT COUNT(*) FROM competitors WHERE team_id = NEW.team_id) >= 5
+    BEGIN
+      SELECT RAISE(ABORT, 'A team can have at most 5 competitors');
+    END
+  `);
+  await runSql(`
+    CREATE TRIGGER IF NOT EXISTS competitors_team_capacity_update
+    BEFORE UPDATE OF team_id ON competitors
+    WHEN NEW.team_id IS NOT NULL AND NEW.team_id IS NOT OLD.team_id
+      AND (SELECT COUNT(*) FROM competitors WHERE team_id = NEW.team_id) >= 5
+    BEGIN
+      SELECT RAISE(ABORT, 'A team can have at most 5 competitors');
+    END
   `);
 
   await runSql(`
@@ -359,6 +413,9 @@ app.delete('/api/teams/:id', requireAdmin, async (req, res) => {
     await runSql(`DELETE FROM teams WHERE id = ?`, [Number(req.params.id)]);
     res.json({ ok: true });
   } catch (err) {
+    if (err.message.includes('Cannot delete a team with competitors')) {
+      return res.status(409).json({ error: 'Move all competitors to another team before deleting this team' });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -384,6 +441,9 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
     if (!bib || !full_name || !dob || !['M', 'F'].includes(sex) || !nationality) {
       return res.status(400).json({ error: 'Bib, name, DOB, sex, and nationality are required' });
     }
+    if (!isValidTeamId(team_id)) {
+      return res.status(400).json({ error: 'Select a team for this competitor' });
+    }
     const result = await runSql(
       `INSERT INTO competitors (bib, full_name, dob, sex, nationality, team_id, age_cat_override)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -393,12 +453,18 @@ app.post('/api/competitors', requireAdmin, async (req, res) => {
         dob.trim(),
         sex,
         nationality.trim().toUpperCase(),
-        team_id ? Number(team_id) : null,
+        Number(team_id),
         age_cat_override || ''
       ]
     );
     res.json({ id: result.lastID });
   } catch (err) {
+    if (err.message.includes('A valid team is required')) {
+      return res.status(400).json({ error: 'Select an existing team for this competitor' });
+    }
+    if (err.message.includes('A team can have at most 5 competitors')) {
+      return res.status(400).json({ error: 'This team already has 5 competitors' });
+    }
     res.status(400).json({ error: 'Competitor number already exists or invalid data' });
   }
 });
@@ -407,6 +473,9 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { bib, full_name, dob, sex, nationality, team_id, age_cat_override, tiebreak_score } = req.body;
+    if (!isValidTeamId(team_id)) {
+      return res.status(400).json({ error: 'Select a team for this competitor' });
+    }
     const tb =
       tiebreak_score === '' || tiebreak_score === null || tiebreak_score === undefined
         ? null
@@ -422,7 +491,7 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
         dob.trim(),
         sex,
         nationality.trim().toUpperCase(),
-        team_id ? Number(team_id) : null,
+        Number(team_id),
         age_cat_override || '',
         tb,
         id
@@ -430,6 +499,12 @@ app.put('/api/competitors/:id', requireAdmin, async (req, res) => {
     );
     res.json({ ok: true });
   } catch (err) {
+    if (err.message.includes('A valid team is required')) {
+      return res.status(400).json({ error: 'Select an existing team for this competitor' });
+    }
+    if (err.message.includes('A team can have at most 5 competitors')) {
+      return res.status(400).json({ error: 'This team already has 5 competitors' });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -541,6 +616,38 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Invalid archive JSON format' });
     }
 
+    // Validate membership before removing any existing meet data.
+    const archiveTeamIds = new Set();
+    if (archive.teams !== undefined && !Array.isArray(archive.teams)) {
+      return res.status(400).json({ error: 'Invalid teams in archive' });
+    }
+    for (const team of archive.teams || []) {
+      if (!team || !isValidTeamId(team.id) || archiveTeamIds.has(Number(team.id))) {
+        return res.status(400).json({ error: 'Invalid or duplicate team ID in archive' });
+      }
+      archiveTeamIds.add(Number(team.id));
+    }
+    const teamSizes = new Map();
+    if (archive.competitors !== undefined && !Array.isArray(archive.competitors)) {
+      return res.status(400).json({ error: 'Invalid competitors in archive' });
+    }
+    for (const competitor of archive.competitors || []) {
+      if (!competitor || typeof competitor !== 'object') {
+        return res.status(400).json({ error: 'Invalid competitor in archive' });
+      }
+      const teamId = Number(competitor.team_id);
+      if (!isValidTeamId(competitor.team_id) || !archiveTeamIds.has(teamId)) {
+        return res.status(400).json({
+          error: 'Every archived competitor must belong to an existing archived team. Correct team assignments before importing.'
+        });
+      }
+      const size = (teamSizes.get(teamId) || 0) + 1;
+      if (size > 5) {
+        return res.status(400).json({ error: 'An archived team has more than 5 competitors' });
+      }
+      teamSizes.set(teamId, size);
+    }
+
     await runSql(`DELETE FROM scores`);
     await runSql(`DELETE FROM team_tiebreaks`);
     await runSql(`DELETE FROM competitors`);
@@ -576,7 +683,7 @@ app.post('/api/archive/import', requireAdmin, async (req, res) => {
           c.dob,
           c.sex,
           c.nationality,
-          c.team_id || null,
+          Number(c.team_id),
           c.age_cat_override || '',
           c.tiebreak_score ?? null
         ]

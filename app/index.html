@@ -201,9 +201,11 @@
         <div class="panel-header">
           <div>
             <h2>Teams &amp; Competitors</h2>
-            <p class="muted">Register 5-person teams (A, B, C...) and competitors (A1–A5, B1–B5, or solo bibs).</p>
+            <p class="muted">Every competitor belongs to a team. Teams have five scoring positions (A1–A5, B1–B5, etc.); empty positions automatically score 16 each round. All competitors are also ranked individually.</p>
           </div>
         </div>
+
+        <p id="unassigned-team-warning" class="hint-text hidden" role="alert"></p>
 
         <div class="two-col-grid">
           <!-- Teams Card -->
@@ -261,9 +263,9 @@
               <input type="hidden" id="comp-edit-id" />
               <div class="form-row">
                 <div class="form-group">
-                  <label for="comp-team">Team (or Solo)</label>
-                  <select id="comp-team">
-                    <option value="">-- Solo / Individual Only --</option>
+                  <label for="comp-team">Team *</label>
+                  <select id="comp-team" required>
+                    <option value="" disabled selected>-- Select a team --</option>
                   </select>
                 </div>
                 <div class="form-group">
@@ -442,8 +444,9 @@
               <label for="set-team-mode">Team Round Scoring Rule</label>
               <select id="set-team-mode">
                 <option value="best4">Best 4 of 5 Results Count (Drop Worst)</option>
-                <option value="all5">All Team Members' Results Count (No Drop)</option>
+                <option value="all5">All 5 Positions Count (No Drop)</option>
               </select>
+              <p class="hint-text">Empty team positions count as 16. Results for registered competitors remain pending until their jumps are recorded.</p>
             </div>
             <div class="form-row">
               <div class="form-group">

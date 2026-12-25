@@ -288,34 +288,47 @@ function computeTeamStandings(qualRoundKeys) {
       .filter((c) => c.team_id === team.id)
       .sort((a, b) => a.bib.localeCompare(b.bib));
 
+    // Empty scoring positions are not individual competitors.
+    const positions = [
+      ...members,
+      ...Array.from({ length: Math.max(0, 5 - members.length) }, (_, i) => ({
+        id: `vacant-${i + 1}`,
+        bib: '',
+        full_name: `Empty position ${members.length + i + 1}`,
+        nationality: '',
+        isVacant: true
+      }))
+    ];
+    const invalidTeamSize = members.length > 5;
     let grandTotal = 0;
     let completedRounds = 0;
     const roundTotals = {};
     const droppedMap = {}; // `${compId}:${rk}` -> true if dropped
 
     for (const rk of qualRoundKeys) {
-      const roundEntries = [];
-      for (const m of members) {
+      // An unregistered slot has a fixed penalty of 16. A registered
+      // competitor with no result (or a pending re-jump) is still pending.
+      const roundEntries = positions.map((m) => {
+        if (m.isVacant) return { compId: m.id, val: 16 };
         const sc = scoreMap.get(`${m.id}:${rk}`);
         if (sc && sc.status !== 'RJ' && sc.value !== null && sc.value !== undefined) {
-          roundEntries.push({ compId: m.id, val: Number(sc.value) });
-        } else {
-          // Missing or pending RJ counts as 16 for tentative round math unless unjumped
-          roundEntries.push({ compId: m.id, val: null });
+          return { compId: m.id, val: Number(sc.value) };
         }
-      }
+        return { compId: m.id, val: null };
+      });
 
-      const validEntries = roundEntries.filter((e) => e.val !== null);
-      if (validEntries.length === 0) {
+      // Do not rank an empty team or an unfinished round. A team with
+      // fewer than five actual members can complete a round normally.
+      if (members.length === 0 || invalidTeamSize || roundEntries.some((e) => e.val === null)) {
         roundTotals[rk] = null;
         continue;
       }
 
       completedRounds++;
       // Sort ascending so lowest (best) scores come first
-      const sorted = [...validEntries].sort((a, b) => a.val - b.val);
+      const sorted = [...roundEntries].sort((a, b) => a.val - b.val);
 
-      if (mode === 'best4' && sorted.length >= 5) {
+      if (mode === 'best4') {
         const counting = sorted.slice(0, 4);
         const dropped = sorted[4];
         droppedMap[`${dropped.compId}:${rk}`] = true;
@@ -332,6 +345,8 @@ function computeTeamStandings(qualRoundKeys) {
     return {
       team,
       members,
+      positions,
+      invalidTeamSize,
       roundTotals,
       droppedMap,
       grandTotal,
@@ -362,7 +377,8 @@ function computeTeamStandings(qualRoundKeys) {
 
   let currentRank = 1;
   for (let i = 0; i < teamRows.length; i++) {
-    if (i > 0 && teamRows[i].grandTotal !== teamRows[i - 1].grandTotal) {
+    if (i > 0 && (teamRows[i].completedRounds !== teamRows[i - 1].completedRounds ||
+                  teamRows[i].grandTotal !== teamRows[i - 1].grandTotal)) {
       currentRank = i + 1;
     }
     teamRows[i].rank = teamRows[i].completedRounds === 0 ? '-' : currentRank;
@@ -492,7 +508,7 @@ function renderScoreEntryTab() {
         <tr>
           <td><strong>${escapeHtml(c.bib)}</strong></td>
           <td>${escapeHtml(c.full_name)}</td>
-          <td>${c.team_code ? `${escapeHtml(c.team_code)} - ${escapeHtml(c.team_name)}` : '<em>Solo</em>'}</td>
+          <td>${c.team_code ? `${escapeHtml(c.team_code)} - ${escapeHtml(c.team_name)}` : '<em>Team required</em>'}</td>
           <td>${escapeHtml(c.nationality)}</td>
           <td>${c.sex} / ${getCompetitorAgeCategory(c)}</td>
           <td>${chipHtml}</td>
@@ -606,7 +622,7 @@ function renderBulletin() {
             <th style="width:52px;">Nat</th>
             ${qualOnly.map((rk) => `<th>${rk}</th>`).join('')}
             <th style="width:52px;">TB</th>
-            <th style="width:74px;">Total (cm)</th>
+            <th style="width:74px;">Counted Total (cm)</th>
           </tr>
         </thead>
         <tbody>
@@ -617,24 +633,26 @@ function renderBulletin() {
         <tr class="team-header-row">
           <td>${row.rank}</td>
           <td><strong>${escapeHtml(row.team.code)}</strong></td>
-          <td class="left" colspan="${qualOnly.length + 3}"><strong>${escapeHtml(row.team.name)}</strong></td>
+          <td class="left" colspan="${qualOnly.length + 3}"><strong>${escapeHtml(row.team.name)}</strong>${row.invalidTeamSize ? ' — Too many competitors (maximum 5)' : ''}</td>
           <td class="total-cell">${row.completedRounds > 0 ? String(row.grandTotal).padStart(2, '0') : '—'}</td>
         </tr>
       `;
 
-      for (const m of row.members) {
+      for (const m of row.positions) {
         let memberSum = 0;
-        let memberHasAny = false;
+        let memberHasCountedRound = false;
         const cells = qualOnly
           .map((rk) => {
-            const sc = scoreMap.get(`${m.id}:${rk}`);
-            if (sc && sc.status !== 'RJ' && sc.value !== null) {
-              memberSum += Number(sc.value);
-              memberHasAny = true;
+            const sc = m.isVacant
+              ? { value: 16, status: 'VALID' }
+              : scoreMap.get(`${m.id}:${rk}`);
+            const isDropped = row.droppedMap[`${m.id}:${rk}`];
+            if (row.roundTotals[rk] !== null) {
+              memberHasCountedRound = true;
+              if (!isDropped) memberSum += Number(sc.value);
             }
             const txt = formatScoreCell(sc);
-            const isDropped = row.droppedMap[`${m.id}:${rk}`];
-            return isDropped ? `<td class="dropped-score">(${txt})</td>` : `<td>${txt}</td>`;
+            return isDropped ? `<td class="dropped-score">${txt}</td>` : `<td>${txt}</td>`;
           })
           .join('');
 
@@ -642,11 +660,11 @@ function renderBulletin() {
           <tr>
             <td></td>
             <td>${escapeHtml(m.bib)}</td>
-            <td class="left">${escapeHtml(m.full_name)}</td>
+            <td class="left">${escapeHtml(m.full_name)}${m.isVacant ? ' (automatic 16)' : ''}</td>
             <td>${escapeHtml(m.nationality)}</td>
             ${cells}
             <td></td>
-            <td>${memberHasAny ? String(memberSum).padStart(2, '0') : '—'}</td>
+            <td>${memberHasCountedRound ? String(memberSum).padStart(2, '0') : '—'}</td>
           </tr>
         `;
       }
@@ -726,7 +744,7 @@ function renderBulletin() {
         <td>${r.comp.sex}</td>
         <td>${r.ageCat}</td>
         <td>${escapeHtml(r.comp.nationality)}</td>
-        <td class="left">${r.comp.team_name ? escapeHtml(r.comp.team_name) : 'Solo'}</td>
+        <td class="left">${r.comp.team_name ? escapeHtml(r.comp.team_name) : 'Team required'}</td>
         ${roundCells}
         <td>${r.comp.tiebreak_score ?? ''}</td>
         <td class="total-cell">${r.validCount > 0 ? String(r.total).padStart(2, '0') : '—'}</td>
@@ -743,6 +761,13 @@ function renderBulletin() {
 }
 // --- TEAMS & COMPETITORS MANAGEMENT (ADMIN) ---
 function renderTeamsAndCompetitorsTab() {
+  const unassigned = state.competitors.filter((c) => !state.teams.some((t) => t.id === c.team_id));
+  const warning = document.getElementById('unassigned-team-warning');
+  warning.classList.toggle('hidden', unassigned.length === 0);
+  warning.textContent = unassigned.length
+    ? `${unassigned.length} existing competitor(s) need a team. Edit each competitor and select or create their team. Their recorded scores are preserved.`
+    : '';
+
   const teamsTbody = document.getElementById('teams-tbody');
   teamsTbody.innerHTML = state.teams
     .map((t) => {
@@ -756,7 +781,7 @@ function renderTeamsAndCompetitorsTab() {
           <td>${t.tiebreak_score ?? '—'}</td>
           <td>
             <button class="btn btn-ghost btn-sm" onclick="editTeam(${t.id})">Edit</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteTeam(${t.id})">Del</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteTeam(${t.id})" ${count > 0 ? 'disabled title="Move all competitors to another team first"' : ''}>Del</button>
           </td>
         </tr>
       `;
@@ -767,11 +792,11 @@ function renderTeamsAndCompetitorsTab() {
   const teamSelect = document.getElementById('comp-team');
   const prevTeam = teamSelect.value;
   teamSelect.innerHTML =
-    `<option value="">-- Solo / Individual Only --</option>` +
+    `<option value="" disabled selected>-- Select a team --</option>` +
     state.teams
       .map((t) => `<option value="${t.id}">${escapeHtml(t.code)} — ${escapeHtml(t.name)}</option>`)
       .join('');
-  if (prevTeam) teamSelect.value = prevTeam;
+  teamSelect.value = state.teams.some((t) => String(t.id) === prevTeam) ? prevTeam : '';
 
   renderCompetitorsTable();
 }
@@ -799,7 +824,7 @@ function renderCompetitorsTable() {
         <td>${getCompetitorAgeCategory(c)}${c.age_cat_override ? ' *' : ''}</td>
         <td>${c.sex}</td>
         <td>${escapeHtml(c.nationality)}</td>
-        <td>${c.team_code ? `${escapeHtml(c.team_code)} - ${escapeHtml(c.team_name)}` : '<em>Solo</em>'}</td>
+        <td>${c.team_code ? `${escapeHtml(c.team_code)} - ${escapeHtml(c.team_name)}` : '<em>Team required</em>'}</td>
         <td>${c.tiebreak_score ?? '—'}</td>
         <td>
           <button class="btn btn-ghost btn-sm" onclick="editCompetitor(${c.id})">Edit</button>
@@ -833,7 +858,10 @@ function resetTeamForm() {
 }
 
 window.deleteTeam = async function (id) {
-  if (!confirm('Delete this team? Competitors in this team will become Solo jumpers.')) return;
+  if (state.competitors.some((c) => c.team_id === id)) {
+    return showToast('Move all competitors to another team before deleting this team.', true);
+  }
+  if (!confirm('Delete this empty team?')) return;
   try {
     await api(`/api/teams/${id}`, { method: 'DELETE' });
     await reloadAllData();
@@ -847,7 +875,7 @@ window.editCompetitor = function (id) {
   const c = state.competitors.find((x) => x.id === id);
   if (!c) return;
   document.getElementById('comp-edit-id').value = c.id;
-  document.getElementById('comp-team').value = c.team_id || '';
+  document.getElementById('comp-team').value = state.teams.some((t) => t.id === c.team_id) ? String(c.team_id) : '';
   document.getElementById('comp-bib').value = c.bib;
   document.getElementById('comp-name').value = c.full_name;
   document.getElementById('comp-dob').value = c.dob;
@@ -1157,8 +1185,12 @@ function bindStaticEvents() {
   document.getElementById('comp-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const editId = document.getElementById('comp-edit-id').value;
+    const teamId = document.getElementById('comp-team').value;
+    if (!teamId || !state.teams.some((t) => String(t.id) === teamId)) {
+      return showToast('Select a team for this competitor first.', true);
+    }
     const payload = {
-      team_id: document.getElementById('comp-team').value || null,
+      team_id: Number(teamId),
       bib: document.getElementById('comp-bib').value,
       full_name: document.getElementById('comp-name').value,
       dob: document.getElementById('comp-dob').value,
